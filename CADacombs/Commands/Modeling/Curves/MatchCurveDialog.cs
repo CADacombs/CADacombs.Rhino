@@ -124,7 +124,7 @@ namespace CADacombs.Commands.Modeling.Curves
             _initAngleTolText = FormatUtils.FormatTolerance(MatchCrvOptions.AngleTolDeg, prec);
             _initCurvTolText = FormatUtils.FormatTolerance(MatchCrvOptions.CurvatureMagTolPct, prec);
 
-            _chkLimitDev = new CheckBox { Text = "Crv dev limit:", Checked = MatchCrvOptions.LimitCrvDev };
+            _chkLimitDev = new CheckBox { Text = "Deviation limit", Checked = MatchCrvOptions.LimitCrvDev };
             _chkLimitDev.CheckedChanged += OnOptionChanged;
             _txtDevTol = new TextBox { Text = _initDevTolText, Width = 60 };
             _txtDevTol.TextChanged += OnToleranceTextChanged;
@@ -161,11 +161,11 @@ namespace CADacombs.Commands.Modeling.Curves
             _ddNurbsMode.SelectedIndex = Math.Max(0, Math.Min(2, MatchCrvOptions.NurbsMode));
             _ddNurbsMode.SelectedIndexChanged += OnOptionChanged;
 
-            _chkIncrAsNeeded = new CheckBox { Text = "Incr as needed", Checked = MatchCrvOptions.IncrAsNeeded != 2 };
+            _chkIncrAsNeeded = new CheckBox { Text = "Increase as needed", Checked = MatchCrvOptions.IncrAsNeeded != 2 };
             _chkIncrAsNeeded.CheckedChanged += OnOptionChanged;
 
             _rbDeg = new RadioButton { Text = "Deg" };
-            _rbSpan = new RadioButton(_rbDeg) { Text = "Span ct" };
+            _rbSpan = new RadioButton(_rbDeg) { Text = "Span count" };
 
             if (MatchCrvOptions.IncrAsNeeded == 1) _rbSpan.Checked = true;
             else _rbDeg.Checked = true;
@@ -176,10 +176,10 @@ namespace CADacombs.Commands.Modeling.Curves
             _chkPreventInflections = new CheckBox { Text = "Reject added inflections", Checked = MatchCrvOptions.PreventExtraInflections };
             _chkPreventInflections.CheckedChanged += OnOptionChanged;
 
-            _chkPreserveInternalCont = new CheckBox { Text = "Preserve internal cont.", Checked = MatchCrvOptions.PreserveInternalContinuity };
+            _chkPreserveInternalCont = new CheckBox { Text = "Preserve knot continuity", Checked = MatchCrvOptions.PreserveInternalContinuity };
             _chkPreserveInternalCont.CheckedChanged += OnOptionChanged;
 
-            _lblMaxIntThru = new Label { Text = "thru" };
+            _lblMaxIntThru = new Label { Text = "up through" };
             _rbIntG2 = new RadioButton { Text = "G2" };
             _rbIntG3 = new RadioButton(_rbIntG2) { Text = "G3" };
 
@@ -221,25 +221,25 @@ namespace CADacombs.Commands.Modeling.Curves
             layout.AddRow(new Panel { Height = 1, BackgroundColor = Colors.LightGrey });
 
             layout.AddRow(_chkSkipAtCont);
-            layout.AddRow(new Panel { Padding = new Padding(24, 0, 0, 0), Content = new Label { Text = "within these tolerances:" } });
+            layout.AddRow(new Panel { Padding = new Padding(24, 0, 0, 0), Content = new Label { Text = "within these tolerances" } });
 
             var skipGrid = new TableLayout { Spacing = new Size(5, 4) };
-            skipGrid.Rows.Add(new TableRow(new Label { Text = "Position:", VerticalAlignment = VerticalAlignment.Center }, _txtPosTol, null));
-            skipGrid.Rows.Add(new TableRow(new Label { Text = "Angle (°):", VerticalAlignment = VerticalAlignment.Center }, _txtAngleTol, null));
-            skipGrid.Rows.Add(new TableRow(new Label { Text = "Rel crv (%):", VerticalAlignment = VerticalAlignment.Center }, _txtCurvTol, null));
+            skipGrid.Rows.Add(new TableRow(new Label { Text = "Position", VerticalAlignment = VerticalAlignment.Center }, _txtPosTol, null));
+            skipGrid.Rows.Add(new TableRow(new Label { Text = "Angle (°)", VerticalAlignment = VerticalAlignment.Center }, _txtAngleTol, null));
+            skipGrid.Rows.Add(new TableRow(new Label { Text = "Curvature (%)", VerticalAlignment = VerticalAlignment.Center }, _txtCurvTol, null));
             layout.AddRow(new Panel { Padding = new Padding(24, 0, 0, 0), Content = skipGrid });
 
             var devStack = new StackLayout { Orientation = Orientation.Horizontal, Spacing = 6, VerticalContentAlignment = VerticalAlignment.Center, Items = { _chkLimitDev, _txtDevTol } };
             layout.AddRow(devStack);
 
             var primGrid = new TableLayout { Spacing = new Size(6, 4) };
-            primGrid.Rows.Add(new TableRow(new Label { Text = "Lines:", VerticalAlignment = VerticalAlignment.Center }, _ddLineMode, null));
-            primGrid.Rows.Add(new TableRow(new Label { Text = "Arcs:", VerticalAlignment = VerticalAlignment.Center }, _ddArcMode, null));
-            primGrid.Rows.Add(new TableRow(new Label { Text = "NURBS:", VerticalAlignment = VerticalAlignment.Center }, _ddNurbsMode, null));
+            primGrid.Rows.Add(new TableRow(new Label { Text = "Lines", VerticalAlignment = VerticalAlignment.Center }, _ddLineMode, null));
+            primGrid.Rows.Add(new TableRow(new Label { Text = "Arcs", VerticalAlignment = VerticalAlignment.Center }, _ddArcMode, null));
+            primGrid.Rows.Add(new TableRow(new Label { Text = "NURBS", VerticalAlignment = VerticalAlignment.Center }, _ddNurbsMode, null));
             layout.AddRow(primGrid);
 
             var incrStack = new StackLayout { Orientation = Orientation.Horizontal, Spacing = 8, Items = { _rbDeg, _rbSpan } };
-            var maxIntStack = new StackLayout { Orientation = Orientation.Horizontal, Spacing = 8, VerticalContentAlignment = VerticalAlignment.Center, Items = { _lblMaxIntThru, _rbIntG2, _rbIntG3 } };
+            var maxIntStack = new StackLayout { Orientation = Orientation.Horizontal, Spacing = 6, VerticalContentAlignment = VerticalAlignment.Center, Items = { _lblMaxIntThru, _rbIntG2, _rbIntG3 } };
 
             var nurbsStack = new StackLayout
             {
