@@ -793,9 +793,17 @@ namespace CADacombs.Core.Curves
 
             if (requiredPres >= 3)
             {
-                bool sameEnd = !workIsT1;
-                if (!CurveMatchMath.AreCurvesAtContinuity(
-                    origWorkSeg, sameEnd, candSeg, sameEnd, 2, ptTol, effAngleTolDeg, effCurvTolPct))
+                double tOrigOther = workIsT1 ? origWorkSeg.Domain.T0 : origWorkSeg.Domain.T1;
+                double tCandOther = workIsT1 ? candSeg.Domain.T0 : candSeg.Domain.T1;
+                CurveEvaluationSide sideOther = workIsT1 ? CurveEvaluationSide.Above : CurveEvaluationSide.Below;
+
+                var vOrig = ContinuityUtils.GetContinuityVectorsAt(origWorkSeg, tOrigOther, sideOther);
+                var vCand = ContinuityUtils.GetContinuityVectorsAt(candSeg, tCandOther, sideOther);
+
+                int? otherLevel = ContinuityUtils.GetContinuityLevel(
+                    vCand, vOrig, ptTol, effAngleTolDeg, effAngleTolDeg, effCurvTolPct);
+
+                if (!otherLevel.HasValue || otherLevel.Value < 2)
                 {
                     return false;
                 }
