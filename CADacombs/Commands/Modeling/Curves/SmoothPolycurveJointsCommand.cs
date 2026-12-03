@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Generic;
 using Rhino;
 using Rhino.Commands;
 using Rhino.DocObjects;
 using Rhino.Geometry;
 using Rhino.Input;
 using Rhino.Input.Custom;
+using Rhino.UI;
 using CADacombs.Core.Curves;
 using CADacombs.Core.Reporting;
 
@@ -30,6 +32,93 @@ namespace CADacombs.Commands.Modeling.Curves
         {
             SmoothCrvJointsOptions.Load(this.Settings);
 
+            if (mode == RunMode.Interactive)
+            {
+                return RunInteractive(doc);
+            }
+
+            return RunScripted(doc);
+        }
+
+        private Result RunInteractive(RhinoDoc doc)
+        {
+            var go = new GetObject();
+            go.SetCommandPrompt("Select polycurves to smooth joints");
+            go.GeometryFilter = ObjectType.Curve;
+            go.SubObjectSelect = false;
+            go.GroupSelect = true;
+
+            go.SetCustomGeometryFilter((RhinoObject rhObj, GeometryBase geom, ComponentIndex compIdx) =>
+            {
+                if (rhObj.ObjectType == ObjectType.InstanceReference) return false;
+                return geom is PolyCurve;
+            });
+
+            go.GetMultiple(1, 0);
+            if (go.CommandResult() != Result.Success)
+                return go.CommandResult();
+
+            ObjRef[] objRefs = go.Objects();
+            var inputCurves = new List<PolyCurve>();
+            var validRefs = new List<ObjRef>();
+
+            foreach (var objRef in objRefs)
+            {
+                if (objRef.Curve() is PolyCurve pc)
+                {
+                    inputCurves.Add(pc);
+                    validRefs.Add(objRef);
+                }
+            }
+
+            if (inputCurves.Count == 0)
+                return Result.Cancel;
+
+            doc.Objects.UnselectAll();
+            doc.Views.Redraw();
+
+            var conduit = new SmoothCrvJointsConduit { Enabled = true };
+            var dialog = new SmoothCrvJointsDialog(this.Settings, inputCurves, conduit);
+            var parent = RhinoEtoApp.MainWindowForDocument(doc);
+
+            RhinoApp.SetCommandPrompt("Continue in dialog...");
+            dialog.ShowSemiModal(doc, parent);
+            RhinoApp.SetCommandPrompt("Command complete.");
+
+            conduit.Enabled = false;
+            conduit.PreviewCurves = null;
+
+            if (!dialog.Result || !dialog.HasChanges || dialog.ResultCurves == null)
+            {
+                if (dialog.ResultCurves != null)
+                {
+                    foreach (var rc in dialog.ResultCurves) rc?.Dispose();
+                }
+                doc.Views.Redraw();
+                return Result.Cancel;
+            }
+
+            int processedCount = 0;
+            for (int i = 0; i < validRefs.Count; i++)
+            {
+                bool wasMod = i < dialog.CurveWasModified.Count && dialog.CurveWasModified[i];
+                Curve resCrv = i < dialog.ResultCurves.Count ? dialog.ResultCurves[i] : null;
+
+                if (wasMod && resCrv != null)
+                {
+                    ProcessResults(doc, validRefs[i], inputCurves[i], resCrv);
+                    processedCount++;
+                }
+
+                resCrv?.Dispose();
+            }
+
+            doc.Views.Redraw();
+            return processedCount > 0 ? Result.Success : Result.Failure;
+        }
+
+        private Result RunScripted(RhinoDoc doc)
+        {
             var go = new GetObject();
             go.SetCommandPrompt("Select polycurves to smooth joints");
             go.GeometryFilter = ObjectType.Curve;
