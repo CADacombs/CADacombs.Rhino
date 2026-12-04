@@ -15,7 +15,9 @@ namespace CADacombs.Core.Curves
             double docTol,
             double? overrideDevTol = null,
             double? overrideMinLen = null,
-            bool bypassMaxRadius = false)
+            bool bypassMaxRadius = false,
+            double? overrideTanTol = null,
+            bool? overrideTolByRatio = null)
         {
             if (geom == null)
                 return (null, 0.0, "Geometry not found! It will be skipped.");
@@ -55,6 +57,12 @@ namespace CADacombs.Core.Curves
                 arcCurve = new ArcCurve(new Arc(crv.PointAtStart, pts[0], crv.PointAtEnd)); 
             }
 
+            if (!arcCurve.IsValid)
+            {
+                arcCurve.Dispose();
+                return (null, 0.0, "Failed to construct a valid circular arc.");
+            }
+
             double arcLength = arcCurve.GetLength();
             List<string> sizeLogs = new List<string>();
 
@@ -66,33 +74,55 @@ namespace CADacombs.Core.Curves
                 sizeLogs.Add("Radius is too large"); 
 
             if (sizeLogs.Count > 0)
+            {
+                arcCurve.Dispose();
                 return (null, 0.0, string.Join(" and ", sizeLogs) + "."); 
+            }
 
-            bool success = Rhino.Geometry.Curve.GetDistancesBetweenCurves(crv, arcCurve, docTol, out double maxDev, out _, out _, out _, out _, out _);
+            double effSampleTol = docTol > RhinoMath.ZeroTolerance ? docTol : 1e-4;
+            bool success = Rhino.Geometry.Curve.GetDistancesBetweenCurves(crv, arcCurve, effSampleTol, out double maxDev, out _, out _, out _, out _, out _);
             if (!success)
+            {
+                arcCurve.Dispose();
                 return (null, 0.0, "Deviation was not returned from GetDistancesBetweenCurves."); 
+            }
 
             double devTol = overrideDevTol ?? ConvertToArcOptions.DevTol;
+            bool useTolByRatio = overrideTolByRatio ?? ConvertToArcOptions.TolByRatio;
 
-            if (ConvertToArcOptions.TolByRatio) 
+            if (useTolByRatio) 
             {
                 double ratio = maxDev > 0.0 ? arcLength / maxDev : double.MaxValue;
                 if (ratio < ConvertToArcOptions.TolRatio)
+                {
+                    arcCurve.Dispose();
                     return (null, maxDev, "Curve was not converted because its (length / deviation) ratio is too small."); 
+                }
             }
             else
             {
                 if (maxDev > devTol)
+                {
+                    arcCurve.Dispose();
                     return (null, maxDev, $"Required distance deviation to convert: {maxDev:E3}"); 
+                }
             }
 
+            double tanTol = overrideTanTol ?? ConvertToArcOptions.TanTol;
+
             double startAngleDeg = RhinoMath.ToDegrees(Vector3d.VectorAngle(arcCurve.TangentAtStart, crv.TangentAtStart));
-            if (startAngleDeg > ConvertToArcOptions.TanTol)
+            if (startAngleDeg > tanTol)
+            {
+                arcCurve.Dispose();
                 return (null, 0.0, "Tangent vector difference at start was above tolerance."); 
+            }
 
             double endAngleDeg = RhinoMath.ToDegrees(Vector3d.VectorAngle(arcCurve.TangentAtEnd, crv.TangentAtEnd));
-            if (endAngleDeg > ConvertToArcOptions.TanTol)
+            if (endAngleDeg > tanTol)
+            {
+                arcCurve.Dispose();
                 return (null, 0.0, "Tangent vector difference at end was above tolerance."); 
+            } 
 
             return (arcCurve, maxDev, null);
         }

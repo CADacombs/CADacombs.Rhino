@@ -8,6 +8,27 @@ using CADacombs.Core.Curves;
 
 namespace CADacombs.Commands.Modeling.Curves
 {
+    internal static class CurvePreviewPalette
+    {
+        public static readonly Color DefaultLineColor = Color.FromArgb(0xAA, 0xFF, 0x66);     // #AAFF66
+        public static readonly Color DefaultPolylineColor = Color.FromArgb(0xCC, 0x44, 0xCC); // #CC44CC
+        public static readonly Color DefaultArcColor = Color.FromArgb(0xAA, 0xFF, 0xEE);      // #AAFFEE
+        public static readonly Color DefaultBezierColor = Color.FromArgb(0x00, 0x88, 0xFF);   // #0088FF
+        public static readonly Color DefaultNurbsColor = Color.FromArgb(0xDD, 0x88, 0x55);    // #DD8855
+
+        public static Color LineColor { get; set; } = DefaultLineColor;
+        public static Color PolylineColor { get; set; } = DefaultPolylineColor;
+        public static Color ArcColor { get; set; } = DefaultArcColor;
+        public static Color BezierColor { get; set; } = DefaultBezierColor;
+        public static Color NurbsColor { get; set; } = DefaultNurbsColor;
+
+        public static bool ShowLines { get; set; } = true;
+        public static bool ShowPolylines { get; set; } = true;
+        public static bool ShowArcs { get; set; } = true;
+        public static bool ShowBeziers { get; set; } = true;
+        public static bool ShowNurbs { get; set; } = true;
+    }
+
     public class SimplifyCrvConduit : DisplayConduit
     {
         public List<Curve> PreviewCurves { get; set; } = new List<Curve>();
@@ -15,17 +36,17 @@ namespace CADacombs.Commands.Modeling.Curves
         public bool ShowControlPolygon { get; set; } = true;
         public bool ShowContinuity { get; set; } = true;
 
-        public bool HighlightLines { get; set; } = true;
-        public bool HighlightPolylines { get; set; } = true;
-        public bool HighlightArcs { get; set; } = true;
-        public bool HighlightBeziers { get; set; } = true;
-        public bool HighlightNurbs { get; set; } = true;
+        public bool HighlightLines { get; set; } = CurvePreviewPalette.ShowLines;
+        public bool HighlightPolylines { get; set; } = CurvePreviewPalette.ShowPolylines;
+        public bool HighlightArcs { get; set; } = CurvePreviewPalette.ShowArcs;
+        public bool HighlightBeziers { get; set; } = CurvePreviewPalette.ShowBeziers;
+        public bool HighlightNurbs { get; set; } = CurvePreviewPalette.ShowNurbs;
 
-        public Color LineColor { get; set; } = Color.LimeGreen;
-        public Color PolylineColor { get; set; } = Color.Purple;
-        public Color ArcColor { get; set; } = GetDefaultArcColor();
-        public Color BezierColor { get; set; } = Color.Blue;
-        public Color NurbsColor { get; set; } = Color.White;
+        public Color LineColor { get; set; } = CurvePreviewPalette.LineColor;
+        public Color PolylineColor { get; set; } = CurvePreviewPalette.PolylineColor;
+        public Color ArcColor { get; set; } = CurvePreviewPalette.ArcColor;
+        public Color BezierColor { get; set; } = CurvePreviewPalette.BezierColor;
+        public Color NurbsColor { get; set; } = CurvePreviewPalette.NurbsColor;
 
         public int PreviewThickness { get; set; } = 5;
 
@@ -33,18 +54,6 @@ namespace CADacombs.Commands.Modeling.Curves
         private double _g1AngleTolDeg = 1.0;
         private double _g2PlusAngleTolDeg = 2.0;
         private double _vectMagTolPct = 5.0;
-
-        private static Color GetDefaultArcColor()
-        {
-            try
-            {
-                return Rhino.ApplicationSettings.AppearanceSettings.FeedbackColor;
-            }
-            catch
-            {
-                return Color.Magenta;
-            }
-        }
 
         protected override void CalculateBoundingBox(CalculateBoundingBoxEventArgs e)
         {

@@ -161,26 +161,95 @@ namespace CADacombs.Core.Curves
                 int jointCount = isClosed ? n : n - 1;
                 bool[] origIsKink = new bool[jointCount];
                 bool[] origUnresolvable = new bool[jointCount];
+                double[] initJointAngleDeg = new double[jointCount];
 
-                for (int j = 0; j < jointCount; j++)
+                NurbsCurve refNurbs = null;
+                bool ownsRefNurbs = false;
+                if (globalRefCurve != null)
                 {
-                    int idxA = j;
-                    int idxB = isClosed ? (j + 1) % n : j + 1;
+                    refNurbs = globalRefCurve as NurbsCurve ?? globalRefCurve.ToNurbsCurve();
+                    ownsRefNurbs = refNurbs != null && !ReferenceEquals(refNurbs, globalRefCurve);
+                }
 
-                    var vA = ContinuityUtils.GetContinuityVectorsAt(workList[idxA].Curve, workList[idxA].Curve.Domain.T1, CurveEvaluationSide.Below);
-                    var vB = ContinuityUtils.GetContinuityVectorsAt(workList[idxB].Curve, workList[idxB].Curve.Domain.T0, CurveEvaluationSide.Above);
+                try
+                {
+                    double[] refSpans = refNurbs?.SpanVector();
 
-                    if (vA.Tangent.IsTiny() || vB.Tangent.IsTiny())
+                    for (int j = 0; j < jointCount; j++)
                     {
-                        origUnresolvable[j] = true;
-                        continue;
-                    }
+                        int idxA = j;
+                        int idxB = isClosed ? (j + 1) % n : j + 1;
 
-                    double angleDeg = RhinoMath.ToDegrees(Vector3d.VectorAngle(vA.Tangent, vB.Tangent));
-                    if (angleDeg >= minKinkAngle)
-                    {
-                        origIsKink[j] = true;
+                        var vA = ContinuityUtils.GetContinuityVectorsAt(workList[idxA].Curve, workList[idxA].Curve.Domain.T1, CurveEvaluationSide.Below);
+                        var vB = ContinuityUtils.GetContinuityVectorsAt(workList[idxB].Curve, workList[idxB].Curve.Domain.T0, CurveEvaluationSide.Above);
+
+                        if (vA.Tangent.IsTiny() || vB.Tangent.IsTiny())
+                        {
+                            origUnresolvable[j] = true;
+                            continue;
+                        }
+
+                        double angleDeg = RhinoMath.ToDegrees(Vector3d.VectorAngle(vA.Tangent, vB.Tangent));
+                        initJointAngleDeg[j] = angleDeg;
+
+                        if (angleDeg >= minKinkAngle)
+                        {
+                            bool isTrueDesignKink = true;
+
+                            // When smoothing after upstream simplification (globalRefCurve != null), verify whether
+                            // the original input curve actually had a kink >= minKinkAngle near this joint.
+                            if (refNurbs != null && angleDeg < 60.0)
+                            {
+                                Point3d jointPt = 0.5 * (vA.Pt + vB.Pt);
+                                double minAdjLen = Math.Min(workList[idxA].Curve.GetLength(), workList[idxB].Curve.GetLength());
+                                double baseRad = Math.Max(docTol * 10.0, globalDevTol < double.MaxValue ? 1.5 * globalDevTol : docTol * 10.0);
+                                double searchRad = Math.Min(0.35 * minAdjLen, baseRad);
+
+                                if (refNurbs.ClosestPoint(jointPt, out double tNear) &&
+                                    jointPt.DistanceTo(refNurbs.PointAt(tNear)) <= searchRad)
+                                {
+                                    double maxRefKinkDeg = 0.0;
+
+                                    if (refSpans != null && refSpans.Length > 2)
+                                    {
+                                        for (int k = 1; k < refSpans.Length - 1; k++)
+                                        {
+                                            double tk = refSpans[k];
+                                            if (jointPt.DistanceTo(refNurbs.PointAt(tk)) <= searchRad)
+                                            {
+                                                var rvA = ContinuityUtils.GetContinuityVectorsAt(refNurbs, tk, CurveEvaluationSide.Below);
+                                                var rvB = ContinuityUtils.GetContinuityVectorsAt(refNurbs, tk, CurveEvaluationSide.Above);
+                                                if (!rvA.Tangent.IsTiny() && !rvB.Tangent.IsTiny())
+                                                {
+                                                    double rk = RhinoMath.ToDegrees(Vector3d.VectorAngle(rvA.Tangent, rvB.Tangent));
+                                                    if (rk > maxRefKinkDeg) maxRefKinkDeg = rk;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (refNurbs.IsClosed && jointPt.DistanceTo(refNurbs.PointAtStart) <= searchRad)
+                                    {
+                                        var rvA = ContinuityUtils.GetContinuityVectorsAt(refNurbs, refNurbs.Domain.T1, CurveEvaluationSide.Below);
+                                        var rvB = ContinuityUtils.GetContinuityVectorsAt(refNurbs, refNurbs.Domain.T0, CurveEvaluationSide.Above);
+                                        if (!rvA.Tangent.IsTiny() && !rvB.Tangent.IsTiny())
+                                        {
+                                            double rk = RhinoMath.ToDegrees(Vector3d.VectorAngle(rvA.Tangent, rvB.Tangent));
+                                            if (rk > maxRefKinkDeg) maxRefKinkDeg = rk;
+                                        }
+                                    }
+
+                                    isTrueDesignKink = maxRefKinkDeg >= minKinkAngle;
+                                }
+                            }
+
+                            origIsKink[j] = isTrueDesignKink;
+                        }
                     }
+                }
+                finally
+                {
+                    if (ownsRefNurbs) refNurbs.Dispose();
                 }
 
                 bool targetG2 = continuityMode >= 1;
@@ -271,9 +340,12 @@ namespace CADacombs.Core.Curves
                     if (vA.Tangent.IsTiny() || vB.Tangent.IsTiny()) continue;
 
                     double curAngleDeg = RhinoMath.ToDegrees(Vector3d.VectorAngle(vA.Tangent, vB.Tangent));
-                    if (curAngleDeg >= minKinkAngle)
+                    double maxAllowedAngleDeg = origIsKink[j]
+                        ? minKinkAngle
+                        : Math.Max(minKinkAngle, initJointAngleDeg[j] + 1.0);
+                    if (curAngleDeg >= maxAllowedAngleDeg)
                     {
-                        if (debug) RhinoApp.WriteLine($"Skipping Joint {jointLabel}: Current angle ({curAngleDeg:F3}°) >= MinKinkAngle ({minKinkAngle}°).");
+                        if (debug) RhinoApp.WriteLine($"Skipping Joint {jointLabel}: Current angle ({curAngleDeg:F3}°) >= MaxAllowed ({maxAllowedAngleDeg:F3}°).");
                         continue;
                     }
 

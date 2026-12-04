@@ -7,6 +7,53 @@ namespace CADacombs.Core.Curves
 {
     public static partial class CurveMatchMath
     {
+        [ThreadStatic]
+        private static HashSet<int> _allowedBezierDegrees;
+
+        [ThreadStatic]
+        private static HashSet<int> _allowedUniformDegrees;
+
+        private sealed class AllowedDegreesScope : IDisposable
+        {
+            private readonly HashSet<int> _prevBez;
+            private readonly HashSet<int> _prevUni;
+
+            public AllowedDegreesScope(HashSet<int> prevBez, HashSet<int> prevUni)
+            {
+                _prevBez = prevBez;
+                _prevUni = prevUni;
+            }
+
+            public void Dispose()
+            {
+                _allowedBezierDegrees = _prevBez;
+                _allowedUniformDegrees = _prevUni;
+            }
+        }
+
+        internal static IDisposable PushAllowedDegreesScope(IEnumerable<int> bezierDegrees, IEnumerable<int> uniformDegrees)
+        {
+            var prevBez = _allowedBezierDegrees;
+            var prevUni = _allowedUniformDegrees;
+            _allowedBezierDegrees = bezierDegrees != null ? new HashSet<int>(bezierDegrees) : null;
+            _allowedUniformDegrees = uniformDegrees != null ? new HashSet<int>(uniformDegrees) : null;
+            return new AllowedDegreesScope(prevBez, prevUni);
+        }
+
+        private static int SnapElevatedDegree(int requiredDeg, bool isSingleSpanPolynomial)
+        {
+            HashSet<int> allowed = isSingleSpanPolynomial ? _allowedBezierDegrees : _allowedUniformDegrees;
+            if (allowed == null) return requiredDeg;
+
+            int best = -1;
+            foreach (int d in allowed)
+            {
+                if (d >= requiredDeg && (best < 0 || d < best))
+                    best = d;
+            }
+            return best;
+        }
+
         private static Dictionary<double, int> GetInternalContinuities(NurbsCurve nc, double posTol, double angleTolDeg, double curvTolPct)
         {
             var dict = new Dictionary<double, int>();
@@ -380,7 +427,16 @@ namespace CADacombs.Core.Curves
                     int targetDeg = Math.Max(ncWip.Degree + Math.Max(0, minCpNeeded - ncWip.Points.Count),
                                              needsDegreeForSmoothness ? Math.Max(2, continuity) : ncWip.Degree);
                     if (targetDeg > ncWip.Degree)
-                        ncWip.IncreaseDegree(targetDeg);
+                    {
+                        bool isSingleSpanPoly = ncWip.SpanCount == 1 && !ncWip.IsRational;
+                        int snappedDeg = SnapElevatedDegree(targetDeg, isSingleSpanPoly);
+                        if (snappedDeg < 0)
+                        {
+                            errorMsg = $"Result cannot be created because elevating to degree {targetDeg} is not enabled in target Degrees.";
+                            return false;
+                        }
+                        ncWip.IncreaseDegree(snappedDeg);
+                    }
                 }
                 else if (incrAsNeeded == 1) // Increase Span Count
                 {

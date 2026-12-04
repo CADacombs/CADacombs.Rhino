@@ -14,7 +14,18 @@ namespace CADacombs.Commands.Modeling.Curves
 
         public bool ShowControlPolygon { get; set; } = true;
         public bool ShowContinuity { get; set; } = true;
-        public bool HighlightPrimitives { get; set; } = true;
+
+        public bool HighlightLines { get; set; } = CurvePreviewPalette.ShowLines;
+        public bool HighlightPolylines { get; set; } = CurvePreviewPalette.ShowPolylines;
+        public bool HighlightArcs { get; set; } = CurvePreviewPalette.ShowArcs;
+        public bool HighlightBeziers { get; set; } = CurvePreviewPalette.ShowBeziers;
+        public bool HighlightNurbs { get; set; } = CurvePreviewPalette.ShowNurbs;
+
+        public Color LineColor { get; set; } = CurvePreviewPalette.LineColor;
+        public Color PolylineColor { get; set; } = CurvePreviewPalette.PolylineColor;
+        public Color ArcColor { get; set; } = CurvePreviewPalette.ArcColor;
+        public Color BezierColor { get; set; } = CurvePreviewPalette.BezierColor;
+        public Color NurbsColor { get; set; } = CurvePreviewPalette.NurbsColor;
 
         public int PreviewThickness { get; set; } = 5;
 
@@ -51,17 +62,7 @@ namespace CADacombs.Commands.Modeling.Curves
             {
                 if (previewCurve == null) continue;
 
-                if (previewCurve is PolyCurve pc)
-                {
-                    for (int i = 0; i < pc.SegmentCount; i++)
-                    {
-                        DrawSingleSegment(e, pc.SegmentCurve(i));
-                    }
-                }
-                else
-                {
-                    DrawSingleSegment(e, previewCurve);
-                }
+                DrawCurveRecursive(e, previewCurve);
 
                 if (ShowContinuity)
                 {
@@ -72,6 +73,23 @@ namespace CADacombs.Commands.Modeling.Curves
             foreach (var dot in previewDots)
             {
                 e.Display.DrawDot(dot.Pt, dot.Label, dot.Color, Color.Black);
+            }
+        }
+
+        private void DrawCurveRecursive(DrawEventArgs e, Curve crv)
+        {
+            if (crv == null) return;
+
+            if (crv is PolyCurve pc)
+            {
+                for (int i = 0; i < pc.SegmentCount; i++)
+                {
+                    DrawCurveRecursive(e, pc.SegmentCurve(i));
+                }
+            }
+            else
+            {
+                DrawSingleSegment(e, crv);
             }
         }
 
@@ -218,43 +236,76 @@ namespace CADacombs.Commands.Modeling.Curves
         {
             if (seg == null) return;
 
-            bool isLineSegment = seg is LineCurve || seg is PolylineCurve;
-            bool isArcSegment = !isLineSegment && seg is ArcCurve;
-
-            if (isLineSegment && HighlightPrimitives)
+            // Categories match CurveStats 1-to-1: Line, Polyline, Arc, Bezier (single-span non-rational NURBS), NURBS.
+            if (seg is LineCurve)
             {
-                e.Display.DrawCurve(seg, Color.LimeGreen, PreviewThickness);
-            }
-            else if (isArcSegment && HighlightPrimitives)
-            {
-                Color feedbackColor = Rhino.ApplicationSettings.AppearanceSettings.FeedbackColor;
-                e.Display.DrawCurve(seg, feedbackColor, PreviewThickness);
-            }
-            else
-            {
-                e.Display.DrawCurve(seg, Color.White, Math.Max(2, PreviewThickness - 2));
-
-                if (ShowControlPolygon)
+                if (HighlightLines)
                 {
-                    NurbsCurve nc = seg as NurbsCurve ?? seg.ToNurbsCurve();
-                    bool ownsNc = nc != null && !ReferenceEquals(nc, seg);
-                    try
+                    e.Display.DrawCurve(seg, LineColor, PreviewThickness);
+                }
+                return;
+            }
+
+            if (seg is PolylineCurve)
+            {
+                if (HighlightPolylines)
+                {
+                    e.Display.DrawCurve(seg, PolylineColor, PreviewThickness);
+                }
+                return;
+            }
+
+            if (seg is ArcCurve)
+            {
+                if (HighlightArcs)
+                {
+                    e.Display.DrawCurve(seg, ArcColor, PreviewThickness);
+                }
+                return;
+            }
+
+            bool isBezier = seg is NurbsCurve bezNc && bezNc.SpanCount == 1 && !bezNc.IsRational;
+            if (isBezier)
+            {
+                if (HighlightBeziers)
+                {
+                    e.Display.DrawCurve(seg, BezierColor, PreviewThickness);
+                    DrawControlPolygonIfEnabled(e, seg);
+                }
+                return;
+            }
+
+            if (HighlightNurbs)
+            {
+                e.Display.DrawCurve(seg, NurbsColor, PreviewThickness);
+                DrawControlPolygonIfEnabled(e, seg);
+            }
+        }
+
+        private void DrawControlPolygonIfEnabled(DrawEventArgs e, Curve seg)
+        {
+            if (!ShowControlPolygon) return;
+
+            NurbsCurve nc = seg as NurbsCurve ?? seg.ToNurbsCurve();
+            bool ownsNc = nc != null && !ReferenceEquals(nc, seg);
+            try
+            {
+                if (nc != null)
+                {
+                    for (int k = 0; k < nc.Points.Count - 1; k++)
                     {
-                        if (nc != null)
-                        {
-                            for (int k = 0; k < nc.Points.Count - 1; k++)
-                            {
-                                e.Display.DrawLine(nc.Points[k].Location, nc.Points[k + 1].Location, Color.DarkGray);
-                                e.Display.DrawPoint(nc.Points[k].Location, PointStyle.ControlPoint, 3, Color.White);
-                            }
-                            e.Display.DrawPoint(nc.Points[nc.Points.Count - 1].Location, PointStyle.ControlPoint, 3, Color.White);
-                        }
+                        e.Display.DrawLine(nc.Points[k].Location, nc.Points[k + 1].Location, Color.DarkGray);
+                        e.Display.DrawPoint(nc.Points[k].Location, PointStyle.ControlPoint, 3, Color.White);
                     }
-                    finally
+                    if (nc.Points.Count > 0)
                     {
-                        if (ownsNc) nc.Dispose();
+                        e.Display.DrawPoint(nc.Points[nc.Points.Count - 1].Location, PointStyle.ControlPoint, 3, Color.White);
                     }
                 }
+            }
+            finally
+            {
+                if (ownsNc) nc.Dispose();
             }
         }
     }

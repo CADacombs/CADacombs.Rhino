@@ -197,9 +197,12 @@ namespace CADacombs.Core.Curves
                     else
                     {
                         int nextAllowed = activeTargets.Where(d => d > deg).Min();
-                        // Prevent a no-op if elevating back to the input's own degree
-                        if (isAlreadyValidBezier && nextAllowed == ncIn.Degree)
+                        // Never elevate back to or above an already-valid Bezier's own degree during reduction
+                        if (isAlreadyValidBezier && nextAllowed >= ncIn.Degree)
+                        {
+                            successfulCurve.Dispose();
                             continue;
+                        }
 
                         successfulCurve.IncreaseDegree(nextAllowed);
                         if (debug) log.AppendLine(logMsg + $" -> Elevated to Degree {nextAllowed}");
@@ -208,10 +211,10 @@ namespace CADacombs.Core.Curves
                 }
             }
 
-            // 3. Exact Degree Elevation for existing valid Beziers whose degree isn't in activeTargets
+            // 3. Exact Degree Elevation for existing valid Beziers whose degree isn't in targetDegrees
             if (isAlreadyValidBezier)
             {
-                if (activeTargets.Contains(ncIn.Degree))
+                if (targetDegrees.Contains(ncIn.Degree))
                 {
                     if (debug) log.AppendLine($"Already a valid degree {ncIn.Degree} Bezier; no lower target degree met tolerance.");
                     return (null, 0.0, log.ToString());

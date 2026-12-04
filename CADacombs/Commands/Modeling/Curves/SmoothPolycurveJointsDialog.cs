@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
 using Eto.Drawing;
 using Eto.Forms;
@@ -16,6 +17,8 @@ namespace CADacombs.Commands.Modeling.Curves
         private const int FallbackMinWidth = 195;
         private const int FallbackMinHeight = 625;
         private const int DefaultDialogHeight = 690;
+        private const int MaxPreviewCacheEntries = 32;
+        private const string OriginalCacheKey = "__ORIGINAL__";
 
         private readonly Rhino.PersistentSettings _settings;
         private readonly List<PolyCurve> _inputCurves;
@@ -64,6 +67,7 @@ namespace CADacombs.Commands.Modeling.Curves
         private Control _bottomSection;
         private RadioButtonList _rblState;
 
+        private Panel _statusSlot;
         private Label _lblProcessedCount;
         private Label _lblMaxDev;
         private Label _lblInflections;
@@ -79,6 +83,12 @@ namespace CADacombs.Commands.Modeling.Curves
         private Button _btnPreview;
         private TextBox _txtPreviewThk;
         private TextBox _txtPreviewTimeout;
+        private Drawable _btnColorLines;
+        private Drawable _btnColorPolylines;
+        private Drawable _btnColorArcs;
+        private Drawable _btnColorBeziers;
+        private Drawable _btnColorNurbs;
+        private Font _swatchFont;
 
         private CheckBox _chkDeleteInput;
         private Button _btnOk;
@@ -94,6 +104,15 @@ namespace CADacombs.Commands.Modeling.Curves
         private bool _hasAppliedMeasuredSize = false;
         private UITimer _typingTimer;
 
+        private readonly Dictionary<string, PreviewCacheEntry> _previewCache =
+            new Dictionary<string, PreviewCacheEntry>(StringComparer.Ordinal);
+        private readonly LinkedList<string> _previewCacheOrder = new LinkedList<string>();
+        private bool _hasBaselineMetrics = false;
+        private JointStats _baselineInJoints;
+        private CurveStats _baselineInStats;
+        private int _baselineInfPre = 0;
+        private double? _baselineMinRadPre = null;
+
         private JointStats _lastInJoints;
         private JointStats _lastOutJoints;
         private CurveStats _lastInStats;
@@ -104,6 +123,32 @@ namespace CADacombs.Commands.Modeling.Curves
         private int _lastInfPost = 0;
         private double? _lastMinRadPre = null;
         private double? _lastMinRadPost = null;
+
+        private sealed class PreviewCacheEntry : IDisposable
+        {
+            public List<Curve> Curves;
+            public List<bool> CurveWasModified;
+            public double MaxDev;
+            public int ProcessedCount;
+            public int ModifiedCount;
+            public JointStats OutJoints;
+            public CurveStats OutStats;
+            public int InfPost;
+            public double? MinRadPost;
+            public bool HasChanges;
+            public bool HadDebugOutput;
+
+            public void Dispose()
+            {
+                if (Curves != null)
+                {
+                    foreach (var c in Curves)
+                        c?.Dispose();
+                    Curves.Clear();
+                    Curves = null;
+                }
+            }
+        }
 
         public List<Curve> ResultCurves { get; private set; }
         public List<bool> CurveWasModified { get; private set; }
@@ -268,6 +313,136 @@ namespace CADacombs.Commands.Modeling.Curves
             };
         }
 
+        private static Color ToEtoColor(System.Drawing.Color c) =>
+            new Color(c.R / 255f, c.G / 255f, c.B / 255f, 1f);
+
+        private static System.Drawing.Color ToDrawingColor(Color c) =>
+            System.Drawing.Color.FromArgb(255, c.Rb, c.Gb, c.Bb);
+
+        private static Color GetContrastingTextColor(Color bg)
+        {
+            float luma = 0.299f * bg.R + 0.587f * bg.G + 0.114f * bg.B;
+            return luma > 0.55f ? Colors.Black : Colors.White;
+        }
+
+        private void SyncConduitSettings()
+        {
+            if (_conduit == null) return;
+
+            _conduit.HighlightLines = CurvePreviewPalette.ShowLines;
+            _conduit.HighlightPolylines = CurvePreviewPalette.ShowPolylines;
+            _conduit.HighlightArcs = CurvePreviewPalette.ShowArcs;
+            _conduit.HighlightBeziers = CurvePreviewPalette.ShowBeziers;
+            _conduit.HighlightNurbs = CurvePreviewPalette.ShowNurbs;
+
+            _conduit.LineColor = CurvePreviewPalette.LineColor;
+            _conduit.PolylineColor = CurvePreviewPalette.PolylineColor;
+            _conduit.ArcColor = CurvePreviewPalette.ArcColor;
+            _conduit.BezierColor = CurvePreviewPalette.BezierColor;
+            _conduit.NurbsColor = CurvePreviewPalette.NurbsColor;
+
+            _conduit.PreviewThickness = GetPreviewThickness();
+        }
+
+        private Drawable CreateColorSwatchButton(
+            string letter,
+            string labelName,
+            Func<Color> getColor,
+            Action<Color> setColor,
+            Func<bool> getEnabled,
+            Action<bool> setEnabled)
+        {
+            bool isHovered = false;
+            var swatch = new Drawable
+            {
+                Size = new Size(16, 21),
+                Cursor = Cursors.Pointer,
+                ToolTip = $"{labelName} preview (Left-click: color, Right-click: toggle)"
+            };
+
+            swatch.Paint += (s, e) =>
+            {
+                Color assigned = getColor();
+                bool enabled = getEnabled();
+                int w = swatch.Width;
+                int h = swatch.Height;
+
+                if (enabled)
+                {
+                    Color fg = GetContrastingTextColor(assigned);
+                    Color border = isHovered ? Colors.Black : Colors.Gray;
+
+                    e.Graphics.FillRectangle(assigned, 1, 1, Math.Max(1, w - 2), Math.Max(1, h - 2));
+                    e.Graphics.DrawRectangle(border, 0.5f, 0.5f, Math.Max(1f, w - 1f), Math.Max(1f, h - 1f));
+
+                    SizeF textSize = e.Graphics.MeasureString(_swatchFont, letter);
+                    float tx = (w - textSize.Width) * 0.5f;
+                    float ty = (h - textSize.Height) * 0.5f;
+                    e.Graphics.DrawText(_swatchFont, fg, tx, ty, letter);
+                }
+                else
+                {
+                    Color offBg = Color.FromGrayscale(0.88f);
+                    Color offFg = Color.FromGrayscale(0.45f);
+                    Color border = isHovered ? Colors.Black : Colors.DarkGray;
+
+                    e.Graphics.FillRectangle(offBg, 1, 1, Math.Max(1, w - 2), Math.Max(1, h - 2));
+                    e.Graphics.FillRectangle(assigned, 1, Math.Max(1, h - 4), Math.Max(1, w - 2), 3);
+                    e.Graphics.DrawRectangle(border, 0.5f, 0.5f, Math.Max(1f, w - 1f), Math.Max(1f, h - 1f));
+
+                    SizeF textSize = e.Graphics.MeasureString(_swatchFont, letter);
+                    float tx = (w - textSize.Width) * 0.5f;
+                    float ty = (h - 3 - textSize.Height) * 0.5f;
+                    e.Graphics.DrawText(_swatchFont, offFg, tx, ty, letter);
+                }
+            };
+
+            swatch.MouseEnter += (s, e) => { isHovered = true; swatch.Invalidate(); };
+            swatch.MouseLeave += (s, e) => { isHovered = false; swatch.Invalidate(); };
+            swatch.MouseDown += (s, e) =>
+            {
+                if (e.Buttons == MouseButtons.Primary || e.Buttons == MouseButtons.Alternate)
+                {
+                    e.Handled = true;
+                }
+            };
+            swatch.MouseUp += (s, e) =>
+            {
+                if (e.Location.X < 0 || e.Location.X > swatch.Width ||
+                    e.Location.Y < 0 || e.Location.Y > swatch.Height)
+                    return;
+
+                if (e.Buttons == MouseButtons.Alternate)
+                {
+                    setEnabled(!getEnabled());
+                    SyncConduitSettings();
+                    swatch.Invalidate();
+                    RhinoDoc.ActiveDoc?.Views.Redraw();
+                    e.Handled = true;
+                    return;
+                }
+
+                if (e.Buttons == MouseButtons.Primary)
+                {
+                    using (var dlg = new ColorDialog { Color = getColor() })
+                    {
+                        if (dlg.ShowDialog(this) == DialogResult.Ok)
+                        {
+                            Color chosen = new Color(dlg.Color.R, dlg.Color.G, dlg.Color.B, 1f);
+                            setColor(chosen);
+                            setEnabled(true);
+                            SyncConduitSettings();
+                            swatch.Invalidate();
+                            RhinoDoc.ActiveDoc?.Views.Redraw();
+                        }
+                    }
+                    e.Handled = true;
+                }
+            };
+
+            return swatch;
+        }
+
         protected override Eto.Drawing.Point? LoadSavedLocation() => SmoothCrvJointsOptions.WindowLocation;
         protected override void SaveCurrentLocation(Eto.Drawing.Point location) => SmoothCrvJointsOptions.WindowLocation = location;
 
@@ -314,8 +489,17 @@ namespace CADacombs.Commands.Modeling.Curves
             _initAngleTolText = FormatUtils.FormatTolerance(SmoothCrvJointsOptions.SkipAngleTolDeg, prec);
             _initCurvTolText = FormatUtils.FormatTolerance(SmoothCrvJointsOptions.SkipCurvTolPct, prec);
 
-            _chkLimitDev = new CheckBox { Text = "Max dev:", Checked = SmoothCrvJointsOptions.LimitCrvDev };
-            _txtDevTol = new TextBox { Text = _initDevTolText };
+            _chkLimitDev = new CheckBox
+            {
+                Text = "Max dist dev",
+                Checked = SmoothCrvJointsOptions.LimitCrvDev,
+                ToolTip = "Maximum perpendicular distance deviation from the original curve."
+            };
+            _txtDevTol = new TextBox
+            {
+                Text = _initDevTolText,
+                ToolTip = "Maximum perpendicular distance deviation from the original curve."
+            };
 
             // --- GROUP 1: CONTINUITY TOLERANCES ---
             _chkSkipAtCont = new CheckBox
@@ -389,23 +573,60 @@ namespace CADacombs.Commands.Modeling.Curves
             _lblInflections = new Label { Text = "Inflections: 0->0", TextColor = Colors.DimGray };
             _lblMinRadius = new Label { Text = "Min radius: (None)->(None)", TextColor = Colors.DimGray };
 
-            _progressBar = new ProgressBar { MinValue = 0, MaxValue = Math.Max(1, _inputCurves.Count), Value = 0, Visible = false, Height = 8 };
+            _progressBar = new ProgressBar { MinValue = 0, MaxValue = Math.Max(1, _inputCurves.Count), Value = 0, Height = 12 };
 
-            _btnPreview = new Button { Text = "Preview", Width = 54, Enabled = false };
+            _swatchFont = new Font(SystemFont.Bold, 8);
+
+            _btnPreview = new Button { Text = "Preview", MinimumSize = new Size(46, 22), Width = 50, Enabled = false };
             _btnPreview.Click += (s, e) => UpdatePreview(false);
 
             _txtPreviewThk = new TextBox
             {
                 Text = SmoothCrvJointsOptions.PreviewThickness.ToString(),
-                Width = 28,
+                Width = 24,
                 ToolTip = "Preview curve thickness (1-100)."
             };
             _txtPreviewTimeout = new TextBox
             {
                 Text = SmoothCrvJointsOptions.AutoPreviewTimeout.ToString(),
-                Width = 28,
+                Width = 24,
                 ToolTip = "Auto-preview timeout in seconds (1-60)."
             };
+
+            _btnColorLines = CreateColorSwatchButton(
+                "L", "Lines",
+                () => ToEtoColor(CurvePreviewPalette.LineColor),
+                c => CurvePreviewPalette.LineColor = ToDrawingColor(c),
+                () => CurvePreviewPalette.ShowLines,
+                b => CurvePreviewPalette.ShowLines = b);
+
+            _btnColorPolylines = CreateColorSwatchButton(
+                "P", "Polylines",
+                () => ToEtoColor(CurvePreviewPalette.PolylineColor),
+                c => CurvePreviewPalette.PolylineColor = ToDrawingColor(c),
+                () => CurvePreviewPalette.ShowPolylines,
+                b => CurvePreviewPalette.ShowPolylines = b);
+
+            _btnColorArcs = CreateColorSwatchButton(
+                "A", "Arcs",
+                () => ToEtoColor(CurvePreviewPalette.ArcColor),
+                c => CurvePreviewPalette.ArcColor = ToDrawingColor(c),
+                () => CurvePreviewPalette.ShowArcs,
+                b => CurvePreviewPalette.ShowArcs = b);
+
+            _btnColorBeziers = CreateColorSwatchButton(
+                "B", "Beziers",
+                () => ToEtoColor(CurvePreviewPalette.BezierColor),
+                c => CurvePreviewPalette.BezierColor = ToDrawingColor(c),
+                () => CurvePreviewPalette.ShowBeziers,
+                b => CurvePreviewPalette.ShowBeziers = b);
+
+            _btnColorNurbs = CreateColorSwatchButton(
+                "N", "NURBS",
+                () => ToEtoColor(CurvePreviewPalette.NurbsColor),
+                c => CurvePreviewPalette.NurbsColor = ToDrawingColor(c),
+                () => CurvePreviewPalette.ShowNurbs,
+                b => CurvePreviewPalette.ShowNurbs = b);
 
             _chkDeleteInput = new CheckBox { Text = "Delete input", Checked = SmoothCrvJointsOptions.DeleteInput };
 
@@ -432,7 +653,11 @@ namespace CADacombs.Commands.Modeling.Curves
             _chkPreserveInternalCont.CheckedChanged += OnOptionChanged;
             _rbIntG2.CheckedChanged += OnOptionChanged;
             _rbIntG3.CheckedChanged += OnOptionChanged;
-            _chkDebug.CheckedChanged += OnOptionChanged;
+            _chkDebug.CheckedChanged += (s, e) =>
+            {
+                if ((_chkDebug.Checked ?? false) && _rblState.SelectedKey == "On")
+                    UpdatePreview(true);
+            };
 
             _rblState.SelectedIndexChanged += OnOptionChanged;
 
@@ -455,12 +680,12 @@ namespace CADacombs.Commands.Modeling.Curves
         {
             // 1. TOP (FIXED, NON-SCROLLABLE) SECTION
             var topGrid = new TableLayout { Spacing = new Size(5, 3) };
-            topGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Continuity:", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_ddContinuity, true)));
-            topGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Open ends:", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_ddOpenEnds, true)));
-            topGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Min kink (°):", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_txtMinKink, true)));
-            topGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Lines:", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_ddLineMode, true)));
-            topGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Arcs:", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_ddArcMode, true)));
-            topGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "NURBS:", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_ddNurbsMode, true)));
+            topGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Continuity", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_ddContinuity, true)));
+            topGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Open ends", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_ddOpenEnds, true)));
+            topGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Min kink (°)", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_txtMinKink, true)));
+            topGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Lines", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_ddLineMode, true)));
+            topGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Arcs", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_ddArcMode, true)));
+            topGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "NURBS", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_ddNurbsMode, true)));
             topGrid.Rows.Add(new TableRow(new TableCell(_chkLimitDev, false), new TableCell(_txtDevTol, true)));
             _topSection = topGrid;
 
@@ -474,9 +699,9 @@ namespace CADacombs.Commands.Modeling.Curves
             // 3. MIDDLE AUTO-SCROLLING AREA WITH 3 COLLAPSIBLE EXPANDERS
             // 3a. Continuity tolerances
             var skipGrid = new TableLayout { Spacing = new Size(5, 3), Padding = new Padding(14, 2, 0, 2) };
-            skipGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Position:", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_txtPosTol, false), null));
-            skipGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Angle (°):", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_txtAngleTol, false), null));
-            skipGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Curvature (%):", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_txtCurvTol, false), null));
+            skipGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Position", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_txtPosTol, false), null));
+            skipGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Angle (°)", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_txtAngleTol, false), null));
+            skipGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Curvature (%)", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_txtCurvTol, false), null));
 
             var contTolStack = new StackLayout
             {
@@ -590,18 +815,54 @@ namespace CADacombs.Commands.Modeling.Curves
             // 4. BOTTOM (FIXED, NON-SCROLLABLE) SECTION
             var jointTable = BuildFixedJointTable();
 
-            var previewBar = new StackLayout
+            _statusSlot = new Panel
+            {
+                Height = 18,
+                Content = _lblProcessedCount
+            };
+
+            var thkPair = new StackLayout
             {
                 Orientation = Orientation.Horizontal,
-                Spacing = 4,
+                Spacing = 2,
                 VerticalContentAlignment = VerticalAlignment.Center,
-                Items =
+                Items = { new Label { Text = "Thk", VerticalAlignment = VerticalAlignment.Center }, _txtPreviewThk }
+            };
+
+            var timeoutPair = new StackLayout
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 2,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Items = { new Label { Text = "T/O", VerticalAlignment = VerticalAlignment.Center }, _txtPreviewTimeout }
+            };
+
+            var previewLeftGroup = new StackLayout
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Items = { _btnPreview, thkPair, timeoutPair }
+            };
+
+            var colorBtnGroup = new StackLayout
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 2,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Items = { _btnColorLines, _btnColorPolylines, _btnColorArcs, _btnColorBeziers, _btnColorNurbs }
+            };
+
+            var previewBar = new TableLayout
+            {
+                Spacing = new Size(4, 0),
+                Rows =
                 {
-                    _btnPreview,
-                    new Label { Text = "Thk:", VerticalAlignment = VerticalAlignment.Center },
-                    _txtPreviewThk,
-                    new Label { Text = "T/O:", VerticalAlignment = VerticalAlignment.Center },
-                    _txtPreviewTimeout
+                    new TableRow(
+                        new TableCell(previewLeftGroup, false),
+                        new TableCell(null, true),
+                        new TableCell(colorBtnGroup, false)
+                    )
                 }
             };
 
@@ -626,11 +887,10 @@ namespace CADacombs.Commands.Modeling.Curves
                 {
                     _rblState,
                     new Panel { Height = 1, BackgroundColor = Colors.LightGrey },
-                    _lblProcessedCount,
+                    _statusSlot,
                     _lblMaxDev,
                     _lblInflections,
                     _lblMinRadius,
-                    _progressBar,
                     jointTable,
                     new Panel { Height = 1, BackgroundColor = Colors.LightGrey },
                     previewBar,
@@ -762,7 +1022,7 @@ namespace CADacombs.Commands.Modeling.Curves
             {
                 _txtPreviewThk.BackgroundColor = Colors.White;
                 SmoothCrvJointsOptions.PreviewThickness = val;
-                _conduit.PreviewThickness = val;
+                SyncConduitSettings();
                 RhinoDoc.ActiveDoc?.Views.Redraw();
             }
             else
@@ -929,12 +1189,26 @@ namespace CADacombs.Commands.Modeling.Curves
             return true;
         }
 
+        private bool IsInputCurve(Curve c)
+        {
+            if (c == null || _inputCurves == null) return false;
+            for (int i = 0; i < _inputCurves.Count; i++)
+            {
+                if (ReferenceEquals(_inputCurves[i], c)) return true;
+            }
+            return false;
+        }
+
         private void DisposePreviousResults()
         {
             _conduit.PreviewCurves = null;
             if (ResultCurves != null)
             {
-                foreach (var c in ResultCurves) c?.Dispose();
+                foreach (var c in ResultCurves)
+                {
+                    if (c != null && !IsInputCurve(c))
+                        c.Dispose();
+                }
                 ResultCurves.Clear();
             }
             CurveWasModified?.Clear();
@@ -949,6 +1223,7 @@ namespace CADacombs.Commands.Modeling.Curves
             _btnPreview.TextColor = Colors.Red;
             _btnPreview.Font = new Font(SystemFont.Bold, _btnPreview.Font.Size);
 
+            _statusSlot.Content = _lblProcessedCount;
             _lblProcessedCount.Text = message;
             _lblMaxDev.Text = "Max dev: --";
             _lblInflections.Text = "Inflections: --";
@@ -965,17 +1240,217 @@ namespace CADacombs.Commands.Modeling.Curves
             _btnPreview.Font = new Font(SystemFont.Default, _btnPreview.Font.Size);
 
             int prec = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision : 4;
+            _statusSlot.Content = _lblProcessedCount;
             _lblProcessedCount.Text = $"Modified {modifiedCount}/{processedCount} curve(s).";
             _lblMaxDev.Text = $"Max dev: {FormatUtils.FormatDistance(maxDev, prec)}";
         }
 
+        private void EnsureBaselineMetrics()
+        {
+            if (_hasBaselineMetrics) return;
+
+            _baselineInJoints = JointStats.Analyze(_inputCurves);
+            _baselineInStats = CurveStats.Analyze(_inputCurves);
+
+            int infPre = 0;
+            double? radPre = null;
+            foreach (var c in _inputCurves)
+            {
+                if (c == null) continue;
+                infPre += c.InflectionPoints()?.Length ?? 0;
+                double? r = RadiusMinimaMath.GetMinimumRadius(c);
+                if (r.HasValue) radPre = radPre.HasValue ? Math.Min(radPre.Value, r.Value) : r.Value;
+            }
+            _baselineInfPre = infPre;
+            _baselineMinRadPre = radPre;
+            _hasBaselineMetrics = true;
+        }
+
+        private static void EvaluateCurveSetMetrics(IList<Curve> curves, out int infCount, out double? minRad)
+        {
+            infCount = 0;
+            minRad = null;
+            if (curves == null) return;
+
+            for (int i = 0; i < curves.Count; i++)
+            {
+                Curve c = curves[i];
+                if (c == null) continue;
+                infCount += c.InflectionPoints()?.Length ?? 0;
+                double? r = RadiusMinimaMath.GetMinimumRadius(c);
+                if (r.HasValue) minRad = minRad.HasValue ? Math.Min(minRad.Value, r.Value) : r.Value;
+            }
+        }
+
+        private void ApplyMetricLabels(int infPre, int infPost, double? radPre, double? radPost)
+        {
+            _lastInfPre = infPre;
+            _lastInfPost = infPost;
+            _lastMinRadPre = radPre;
+            _lastMinRadPost = radPost;
+
+            int prec = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision : 4;
+            string sRadPre = radPre.HasValue ? FormatUtils.FormatDistance(radPre.Value, prec) : "(None)";
+            string sRadPost = radPost.HasValue ? FormatUtils.FormatDistance(radPost.Value, prec) : "(None)";
+            _lblInflections.Text = $"Inflections: {infPre}->{infPost}";
+            _lblMinRadius.Text = $"Min radius: {sRadPre}->{sRadPost}";
+        }
+
+        private static List<Curve> CloneCurveList(IList<Curve> source)
+        {
+            var clones = new List<Curve>(source?.Count ?? 0);
+            if (source == null) return clones;
+            for (int i = 0; i < source.Count; i++)
+                clones.Add(source[i]?.DuplicateCurve());
+            return clones;
+        }
+
+        private void TouchCacheKey(string key)
+        {
+            var node = _previewCacheOrder.Find(key);
+            if (node != null)
+            {
+                _previewCacheOrder.Remove(node);
+                _previewCacheOrder.AddLast(node);
+            }
+        }
+
+        private void StoreInPreviewCache(string key, PreviewCacheEntry entry)
+        {
+            if (_previewCache.TryGetValue(key, out var existing))
+            {
+                if (!ReferenceEquals(existing, entry))
+                    existing.Dispose();
+                _previewCache[key] = entry;
+                TouchCacheKey(key);
+                return;
+            }
+
+            while (_previewCache.Count >= MaxPreviewCacheEntries && _previewCacheOrder.First != null)
+            {
+                string oldestKey = _previewCacheOrder.First.Value;
+                if (oldestKey == OriginalCacheKey && _previewCacheOrder.First.Next != null)
+                    oldestKey = _previewCacheOrder.First.Next.Value;
+
+                _previewCacheOrder.Remove(oldestKey);
+                if (_previewCache.TryGetValue(oldestKey, out var evicted))
+                {
+                    evicted.Dispose();
+                    _previewCache.Remove(oldestKey);
+                }
+            }
+
+            _previewCache[key] = entry;
+            _previewCacheOrder.AddLast(key);
+        }
+
+        private void DisposePreviewCache()
+        {
+            foreach (var kvp in _previewCache)
+                kvp.Value?.Dispose();
+            _previewCache.Clear();
+            _previewCacheOrder.Clear();
+        }
+
+        private string BuildPreviewCacheKey()
+        {
+            if (_rblState.SelectedKey == "Off")
+                return OriginalCacheKey;
+
+            var inv = CultureInfo.InvariantCulture;
+            int contMode = _ddContinuity.SelectedIndex;
+            int openEnds = _ddOpenEnds.SelectedIndex;
+            double minKink = double.Parse(_txtMinKink.Text);
+            int lm = _ddLineMode.SelectedIndex;
+            int am = _ddArcMode.SelectedIndex;
+            int nm = _ddNurbsMode.SelectedIndex;
+
+            var sb = new StringBuilder(128);
+            sb.Append("C:").Append(contMode)
+              .Append("|O:").Append(openEnds)
+              .Append("|K:").Append(minKink.ToString("R", inv))
+              .Append("|M:").Append(lm).Append(':').Append(am).Append(':').Append(nm);
+
+            if (_chkLimitDev.Checked == true)
+            {
+                double devTol = GetEffectiveTolerance(_txtDevTol, _initDevTolText, SmoothCrvJointsOptions.DevTol);
+                sb.Append("|D:").Append(devTol.ToString("R", inv));
+            }
+            else
+            {
+                sb.Append("|D:off");
+            }
+
+            bool canDeform = (nm == 2 || lm == 2 || am == 2);
+            if (canDeform)
+            {
+                int incr = (_chkIncrAsNeeded.Checked == true) ? (_rbDeg.Checked ? 0 : 1) : 2;
+                bool prevInf = _chkPreventInflections.Checked == true;
+                bool presInt = _chkPreserveInternalCont.Checked == true;
+                int maxInt = presInt ? (_rbIntG3.Checked ? 3 : 2) : 0;
+                sb.Append("|N:").Append(incr)
+                  .Append(':').Append(prevInf ? '1' : '0')
+                  .Append(':').Append(presInt ? '1' : '0')
+                  .Append(':').Append(maxInt);
+            }
+
+            if (_chkSkipAtCont.Checked == true)
+            {
+                double posTol = GetEffectiveTolerance(_txtPosTol, _initPosTolText, SmoothCrvJointsOptions.PosTol);
+                double skipAng = GetEffectiveTolerance(_txtAngleTol, _initAngleTolText, SmoothCrvJointsOptions.SkipAngleTolDeg);
+                sb.Append("|S:").Append(posTol.ToString("R", inv))
+                  .Append(':').Append(skipAng.ToString("R", inv));
+                if (contMode >= 1)
+                {
+                    double skipCurv = GetEffectiveTolerance(_txtCurvTol, _initCurvTolText, SmoothCrvJointsOptions.SkipCurvTolPct);
+                    sb.Append(':').Append(skipCurv.ToString("R", inv));
+                }
+            }
+            else
+            {
+                sb.Append("|S:off");
+            }
+
+            return sb.ToString();
+        }
+
+        private void ApplyCachedEntry(string cacheKey, PreviewCacheEntry entry, bool debugRequested)
+        {
+            EnsureBaselineMetrics();
+            TouchCacheKey(cacheKey);
+
+            ResultCurves = CloneCurveList(entry.Curves);
+            CurveWasModified = new List<bool>(entry.CurveWasModified);
+            MaxDeviation = entry.MaxDev;
+            _lastProcessedCount = entry.ProcessedCount;
+            _lastModifiedCount = entry.ModifiedCount;
+            _lastInJoints = _baselineInJoints;
+            _lastOutJoints = entry.OutJoints;
+            _lastInStats = _baselineInStats;
+            _lastOutStats = entry.OutStats;
+            ApplyMetricLabels(_baselineInfPre, entry.InfPost, _baselineMinRadPre, entry.MinRadPost);
+
+            HasChanges = entry.HasChanges;
+            _btnOk.Enabled = HasChanges;
+
+            if (debugRequested && cacheKey != OriginalCacheKey)
+            {
+                RhinoApp.WriteLine($"[SmoothJoints] Loaded cached result ({entry.ModifiedCount}/{entry.ProcessedCount} modified, MaxDev={entry.MaxDev:E3}).");
+            }
+
+            ClearPreviewPending(entry.ProcessedCount, entry.ModifiedCount, entry.MaxDev);
+            UpdateFixedJointTable(_lastInJoints, _lastOutJoints);
+
+            _conduit.PreviewCurves = ResultCurves;
+            RhinoDoc.ActiveDoc?.Views.Redraw();
+        }
+
         private bool UpdatePreview(bool autoRun)
         {
-            _conduit.PreviewThickness = GetPreviewThickness();
+            SyncConduitSettings();
+            EnsureBaselineMetrics();
 
             DisposePreviousResults();
-            ResultCurves = new List<Curve>();
-            CurveWasModified = new List<bool>();
             MaxDeviation = 0.0;
             _lastProcessedCount = 0;
             _lastModifiedCount = 0;
@@ -984,27 +1459,34 @@ namespace CADacombs.Commands.Modeling.Curves
 
             if (showOriginal)
             {
-                HasChanges = false;
-                _btnOk.Enabled = false;
-
-                foreach (var pc in _inputCurves)
+                if (!_previewCache.TryGetValue(OriginalCacheKey, out var origEntry))
                 {
-                    ResultCurves.Add(pc.DuplicateCurve());
-                    CurveWasModified.Add(false);
+                    var origCopies = new List<Curve>(_inputCurves.Count);
+                    var origModFlags = new List<bool>(_inputCurves.Count);
+                    foreach (var pc in _inputCurves)
+                    {
+                        origCopies.Add(pc.DuplicateCurve());
+                        origModFlags.Add(false);
+                    }
+
+                    origEntry = new PreviewCacheEntry
+                    {
+                        Curves = origCopies,
+                        CurveWasModified = origModFlags,
+                        MaxDev = 0.0,
+                        ProcessedCount = _inputCurves.Count,
+                        ModifiedCount = 0,
+                        OutJoints = _baselineInJoints,
+                        OutStats = _baselineInStats,
+                        InfPost = _baselineInfPre,
+                        MinRadPost = _baselineMinRadPre,
+                        HasChanges = false,
+                        HadDebugOutput = true
+                    };
+                    StoreInPreviewCache(OriginalCacheKey, origEntry);
                 }
 
-                _lastProcessedCount = _inputCurves.Count;
-                _lastInJoints = JointStats.Analyze(_inputCurves);
-                _lastOutJoints = JointStats.Analyze(ResultCurves);
-                _lastInStats = CurveStats.Analyze(_inputCurves);
-                _lastOutStats = CurveStats.Analyze(ResultCurves);
-                ComputeGeometricMetrics(_inputCurves, ResultCurves);
-
-                ClearPreviewPending(_inputCurves.Count, 0, 0.0);
-                UpdateFixedJointTable(_lastInJoints, _lastOutJoints);
-
-                _conduit.PreviewCurves = ResultCurves;
-                RhinoDoc.ActiveDoc?.Views.Redraw();
+                ApplyCachedEntry(OriginalCacheKey, origEntry, debugRequested: false);
                 return true;
             }
 
@@ -1014,8 +1496,18 @@ namespace CADacombs.Commands.Modeling.Curves
                 return false;
             }
 
-            _progressBar.Visible = true;
+            bool debug = _chkDebug.Checked ?? false;
+            string cacheKey = BuildPreviewCacheKey();
+            if (_previewCache.TryGetValue(cacheKey, out var cachedEntry) && (!debug || cachedEntry.HadDebugOutput))
+            {
+                ApplyCachedEntry(cacheKey, cachedEntry, debugRequested: debug);
+                return true;
+            }
+
+            ResultCurves = new List<Curve>();
+            CurveWasModified = new List<bool>();
             _progressBar.Value = 0;
+            _statusSlot.Content = _progressBar;
 
             bool success = true;
             var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -1037,7 +1529,6 @@ namespace CADacombs.Commands.Modeling.Curves
             bool prevInf = _chkPreventInflections.Checked ?? true;
             bool presInt = _chkPreserveInternalCont.Checked ?? true;
             int maxInt = _rbIntG3.Checked ? 3 : 2;
-            bool debug = _chkDebug.Checked ?? false;
 
             using (var escape = new EscapeTracker())
             {
@@ -1109,15 +1600,36 @@ namespace CADacombs.Commands.Modeling.Curves
 
                 if (success)
                 {
+                    var outJoints = JointStats.Analyze(ResultCurves);
+                    var outStats = CurveStats.Analyze(ResultCurves);
+                    EvaluateCurveSetMetrics(ResultCurves, out int infPost, out double? radPost);
+                    bool hasChanges = modified > 0;
+
+                    var newEntry = new PreviewCacheEntry
+                    {
+                        Curves = CloneCurveList(ResultCurves),
+                        CurveWasModified = new List<bool>(CurveWasModified),
+                        MaxDev = MaxDeviation,
+                        ProcessedCount = processed,
+                        ModifiedCount = modified,
+                        OutJoints = outJoints,
+                        OutStats = outStats,
+                        InfPost = infPost,
+                        MinRadPost = radPost,
+                        HasChanges = hasChanges,
+                        HadDebugOutput = debug
+                    };
+                    StoreInPreviewCache(cacheKey, newEntry);
+
                     _lastProcessedCount = processed;
                     _lastModifiedCount = modified;
-                    _lastInJoints = JointStats.Analyze(_inputCurves);
-                    _lastOutJoints = JointStats.Analyze(ResultCurves);
-                    _lastInStats = CurveStats.Analyze(_inputCurves);
-                    _lastOutStats = CurveStats.Analyze(ResultCurves);
-                    ComputeGeometricMetrics(_inputCurves, ResultCurves);
+                    _lastInJoints = _baselineInJoints;
+                    _lastOutJoints = outJoints;
+                    _lastInStats = _baselineInStats;
+                    _lastOutStats = outStats;
+                    ApplyMetricLabels(_baselineInfPre, infPost, _baselineMinRadPre, radPost);
 
-                    HasChanges = modified > 0;
+                    HasChanges = hasChanges;
                     _btnOk.Enabled = HasChanges;
 
                     ClearPreviewPending(processed, modified, MaxDeviation);
@@ -1131,43 +1643,11 @@ namespace CADacombs.Commands.Modeling.Curves
                 }
             }
 
-            _progressBar.Visible = false;
+            _statusSlot.Content = _lblProcessedCount;
 
             _conduit.PreviewCurves = ResultCurves;
             RhinoDoc.ActiveDoc?.Views.Redraw();
             return success;
-        }
-
-        private void ComputeGeometricMetrics(List<PolyCurve> inputs, List<Curve> outputs)
-        {
-            int infPre = 0, infPost = 0;
-            double? radPre = null, radPost = null;
-
-            foreach (var c in inputs)
-            {
-                if (c == null) continue;
-                infPre += c.InflectionPoints()?.Length ?? 0;
-                double? r = RadiusMinimaMath.GetMinimumRadius(c);
-                if (r.HasValue) radPre = radPre.HasValue ? Math.Min(radPre.Value, r.Value) : r.Value;
-            }
-            foreach (var c in outputs)
-            {
-                if (c == null) continue;
-                infPost += c.InflectionPoints()?.Length ?? 0;
-                double? r = RadiusMinimaMath.GetMinimumRadius(c);
-                if (r.HasValue) radPost = radPost.HasValue ? Math.Min(radPost.Value, r.Value) : r.Value;
-            }
-
-            _lastInfPre = infPre;
-            _lastInfPost = infPost;
-            _lastMinRadPre = radPre;
-            _lastMinRadPost = radPost;
-
-            int prec = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision : 4;
-            string sRadPre = radPre.HasValue ? FormatUtils.FormatDistance(radPre.Value, prec) : "(None)";
-            string sRadPost = radPost.HasValue ? FormatUtils.FormatDistance(radPost.Value, prec) : "(None)";
-            _lblInflections.Text = $"Inflections: {infPre}->{infPost}";
-            _lblMinRadius.Text = $"Min radius: {sRadPre}->{sRadPost}";
         }
 
         private void OnReportClicked(object sender, EventArgs e)
@@ -1216,7 +1696,7 @@ namespace CADacombs.Commands.Modeling.Curves
             sb.AppendLine($"Doc      : AbsTol={docAbsTol:G} | AngleTol={docAngTol:G} deg | Units={units} | InputPolyCurves={_inputCurves.Count}");
             sb.AppendLine($"Main     : Mode={(_rblState.SelectedKey == "On" ? "Apply" : "Original")} | Continuity={SafeName(contNames, _ddContinuity.SelectedIndex)} | OpenEnds={SafeName(openEndNames, _ddOpenEnds.SelectedIndex)} | MinKink={_txtMinKink.Text} deg");
             sb.AppendLine($"Segments : Lines={SafeName(lineModeNames, _ddLineMode.SelectedIndex)} | Arcs={SafeName(arcModeNames, _ddArcMode.SelectedIndex)} | NURBS={SafeName(nurbsModeNames, _ddNurbsMode.SelectedIndex)}");
-            sb.AppendLine($"MaxDev   : {OnOff(_chkLimitDev)} (DevTol={_txtDevTol.Text}) | DeleteInput={OnOff(_chkDeleteInput)} | Thk={GetPreviewThickness()} | T/O={GetPreviewTimeoutSec()}s");
+            sb.AppendLine($"MaxDistDv: {OnOff(_chkLimitDev)} (DevTol={_txtDevTol.Text}) | DeleteInput={OnOff(_chkDeleteInput)} | Thk={GetPreviewThickness()} | T/O={GetPreviewTimeoutSec()}s");
             sb.AppendLine($"More     : Incr={incrNames[incrIdx]} | RejectInflections={OnOff(_chkPreventInflections)} | PreserveKnotCont={OnOff(_chkPreserveInternalCont)} (thru {(_rbIntG3.Checked ? "G3" : "G2")})");
             sb.AppendLine($"           SkipAtCont={OnOff(_chkSkipAtCont)} (Pos={_txtPosTol.Text}, Ang={_txtAngleTol.Text} deg, Curv={_txtCurvTol.Text}%) | Clipboard={OnOff(_chkReportToClipboard)} | DebugLog={OnOff(_chkDebug)}");
             sb.AppendLine($"Results  : PreviewPending={_previewPending} | Modified={_lastModifiedCount}/{_lastProcessedCount} | HasChanges={HasChanges} | MaxDev={FormatUtils.FormatDistance(MaxDeviation, prec)} ({MaxDeviation:E3})");
@@ -1331,6 +1811,8 @@ namespace CADacombs.Commands.Modeling.Curves
             {
                 DisposePreviousResults();
             }
+
+            DisposePreviewCache();
 
             RhinoDoc.ActiveDoc?.Views.Redraw();
 

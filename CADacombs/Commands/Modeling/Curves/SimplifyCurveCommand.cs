@@ -69,27 +69,46 @@ namespace CADacombs.Commands.Modeling.Curves
             {
                 if (dialog.ResultCurves != null)
                 {
-                    foreach (var rc in dialog.ResultCurves) rc?.Dispose();
+                    foreach (var rc in dialog.ResultCurves)
+                    {
+                        if (rc != null && !inputCurves.Contains(rc)) rc.Dispose();
+                    }
                 }
                 return Result.Cancel;
             }
 
-            int replacedCount = 0;
+            int outputCount = 0;
             for (int i = 0; i < validRefs.Count; i++)
             {
                 if (i < dialog.ResultCurves.Count && dialog.ResultCurves[i] != null)
                 {
-                    if (doc.Objects.Replace(validRefs[i].ObjectId, dialog.ResultCurves[i]))
+                    Curve resCrv = dialog.ResultCurves[i];
+                    if (dialog.DeleteInput)
                     {
-                        replacedCount++;
+                        if (doc.Objects.Replace(validRefs[i].ObjectId, resCrv))
+                        {
+                            doc.Objects.Select(validRefs[i].ObjectId);
+                            outputCount++;
+                        }
                     }
-                    dialog.ResultCurves[i].Dispose();
+                    else
+                    {
+                        Guid addedId = doc.Objects.AddCurve(resCrv);
+                        if (addedId != Guid.Empty)
+                        {
+                            doc.Objects.Select(addedId);
+                            outputCount++;
+                        }
+                    }
+
+                    if (!inputCurves.Contains(resCrv))
+                        resCrv.Dispose();
                 }
             }
 
-            if (replacedCount > 0)
+            if (outputCount > 0)
             {
-                RhinoApp.WriteLine($"Successfully simplified {replacedCount} curve(s). Max Deviation: {dialog.MaxDeviation:E3}");
+                RhinoApp.WriteLine($"Successfully simplified {outputCount} curve(s). Max Deviation: {dialog.MaxDeviation:E3}");
             }
 
             doc.Views.Redraw();
