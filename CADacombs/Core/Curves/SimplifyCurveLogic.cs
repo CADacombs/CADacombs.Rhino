@@ -135,6 +135,11 @@ namespace CADacombs.Core.Curves
 
             SpanConversionUtils.CurveEvaluator arcEval = c =>
             {
+                if (c != null && c.IsClosed && HasClosedSeamHardKink(c, minKinkAngleDeg))
+                {
+                    return (null, 0.0, "Skipped closed curve with intentional seam kink.");
+                }
+
                 var evalRes = ConvertToArcLogic.GetArcCurve(
                     c,
                     docTol: arcSampleTol,
@@ -248,7 +253,7 @@ namespace CADacombs.Core.Curves
                         if (nc != null)
                         {
                             var result = SpanConversionUtils.ConvertBetweenKnots(
-                                nc, evaluator, tolByRatio, tolRatio, devTol, minLen, bulgeTol, onlySplitAtFullyMultipleKnots);
+                                nc, evaluator, tolByRatio, tolRatio, devTol, minLen, bulgeTol, onlySplitAtFullyMultipleKnots, minKinkAngleDeg);
                             nc.Dispose();
 
                             if (result.HasValue)
@@ -330,7 +335,7 @@ namespace CADacombs.Core.Curves
                     if (nc == null) return (curve, 0.0);
 
                     var result = SpanConversionUtils.ConvertBetweenKnots(
-                        nc, evaluator, tolByRatio, tolRatio, devTol, minLen, bulgeTol, onlySplitAtFullyMultipleKnots);
+                        nc, evaluator, tolByRatio, tolRatio, devTol, minLen, bulgeTol, onlySplitAtFullyMultipleKnots, minKinkAngleDeg);
 
                     if (result.HasValue)
                     {
@@ -449,6 +454,13 @@ namespace CADacombs.Core.Curves
                     {
                         var evalRes = ConvertToUniformCurveLogic.TryMakeUniform(
                             span, effUniformDegrees, true, distTol, true, false);
+                        if (evalRes.UniformCurve != null && span.IsClosed &&
+                            HasClosedSeamHardKink(span, minKinkAngleDeg) &&
+                            !HasClosedSeamHardKink(evalRes.UniformCurve, minKinkAngleDeg))
+                        {
+                            evalRes.UniformCurve.Dispose();
+                            return (null, evalRes.Deviation, "Skipped periodic rebuild across intentional closed seam kink.");
+                        }
                         return (evalRes.UniformCurve, evalRes.Deviation, evalRes.Log);
                     };
 
@@ -725,6 +737,13 @@ namespace CADacombs.Core.Curves
                                             HasNearbyPoint(g2Pts, span.PointAtEnd, jointLookupTol);
                             var evalRes = ConvertToUniformCurveLogic.TryMakeUniform(
                                 span, effUniformDegrees, true, distTol, true, needCurv);
+                            if (evalRes.UniformCurve != null && span.IsClosed &&
+                                HasClosedSeamHardKink(span, minKinkAngleDeg) &&
+                                !HasClosedSeamHardKink(evalRes.UniformCurve, minKinkAngleDeg))
+                            {
+                                evalRes.UniformCurve.Dispose();
+                                return (null, evalRes.Deviation, "Skipped periodic rebuild across intentional closed seam kink.");
+                            }
                             return (evalRes.UniformCurve, evalRes.Deviation, evalRes.Log);
                         };
 
@@ -1362,11 +1381,26 @@ namespace CADacombs.Core.Curves
             return false;
         }
 
+        private static bool HasClosedSeamHardKink(Curve crv, double minKinkAngleDeg)
+        {
+            if (crv == null || !crv.IsClosed || minKinkAngleDeg < 0.0) return false;
+
+            var vBelow = ContinuityUtils.GetContinuityVectorsAt(crv, crv.Domain.Max, CurveEvaluationSide.Below);
+            var vAbove = ContinuityUtils.GetContinuityVectorsAt(crv, crv.Domain.Min, CurveEvaluationSide.Above);
+            if (vBelow.Tangent.IsTiny() || vAbove.Tangent.IsTiny())
+                return true;
+
+            double angDeg = RhinoMath.ToDegrees(Vector3d.VectorAngle(vBelow.Tangent, vAbove.Tangent));
+            return angDeg >= minKinkAngleDeg;
+        }
+
         private static Curve SplitKnots(Curve curve, int splitMode, double distTol, double minKinkAngleDeg)
         {
             if (splitMode == 0) return curve;
             if (curve is LineCurve || curve is ArcCurve || curve is PolylineCurve) return curve;
             if (curve is NurbsCurve bnc && bnc.SpanCount == 1 && !bnc.IsRational) return curve;
+
+            double docAbsTol = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelAbsoluteTolerance : 1e-3;
 
             if (curve is PolyCurve pc)
             {
@@ -1408,6 +1442,10 @@ namespace CADacombs.Core.Curves
                     newPc.Dispose();
                     return curve;
                 }
+
+                if (pc.IsClosed && !newPc.IsClosed)
+                    newPc.MakeClosed(Math.Max(docAbsTol * 2.1, 1e-5));
+
                 return newPc;
             }
 
@@ -1416,56 +1454,104 @@ namespace CADacombs.Core.Curves
 
             try
             {
-                HashSet<double> splitParams = new HashSet<double>();
-                double[] spans = nc.SpanVector();
+                double strictPosTol = 0.1 * docAbsTol;
+                double strictAngleTol = MatchCrvOptions.DefaultAngleTolDeg;
+                double strictCurvTol = MatchCrvOptions.DefaultCurvatureMagTolPct;
 
-                if (spans != null && spans.Length > 2)
+                bool NeedsSplitAt(NurbsCurve targetNc, double tBelow, double tAbove)
                 {
-                    double docAbsTol = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelAbsoluteTolerance : 1e-3;
-                    double strictPosTol = 0.1 * docAbsTol;
-                    double strictAngleTol = MatchCrvOptions.DefaultAngleTolDeg;
-                    double strictCurvTol = MatchCrvOptions.DefaultCurvatureMagTolPct;
+                    bool isGInf = ContinuityUtils.IsGInfinity(
+                        targetNc, tAbove, CurveEvaluationSide.Above,
+                        targetNc, tBelow, CurveEvaluationSide.Below, strictAngleTol);
+                    if (isGInf) return false;
 
-                    for (int i = 1; i < spans.Length - 1; i++)
-                    {
-                        double t = spans[i];
+                    var vB = ContinuityUtils.GetContinuityVectorsAt(targetNc, tBelow, CurveEvaluationSide.Below);
+                    var vA = ContinuityUtils.GetContinuityVectorsAt(targetNc, tAbove, CurveEvaluationSide.Above);
 
-                        bool isGInf = ContinuityUtils.IsGInfinity(
-                            nc, t, CurveEvaluationSide.Above, nc, t, CurveEvaluationSide.Below, minKinkAngleDeg);
-                        if (isGInf) continue;
+                    int? gLevel = ContinuityUtils.GetContinuityLevel(
+                        vB, vA, strictPosTol, strictAngleTol, strictAngleTol, strictCurvTol);
+                    int currentLevel = gLevel ?? 0;
 
-                        var vB = ContinuityUtils.GetContinuityVectorsAt(nc, t, CurveEvaluationSide.Below);
-                        var vA = ContinuityUtils.GetContinuityVectorsAt(nc, t, CurveEvaluationSide.Above);
-
-                        int? gLevel = ContinuityUtils.GetContinuityLevel(
-                            vB, vA, strictPosTol, strictAngleTol, strictAngleTol, strictCurvTol);
-                        int currentLevel = gLevel ?? 0;
-
-                        if (splitMode == 1 && currentLevel < 1) splitParams.Add(t);
-                        else if (splitMode == 2 && currentLevel < 2) splitParams.Add(t);
-                    }
+                    if (splitMode == 1 && currentLevel < 1) return true;
+                    if (splitMode == 2 && currentLevel < 2) return true;
+                    return false;
                 }
 
-                if (splitParams.Count == 0) return curve;
-
-                List<double> tNodes = new List<double> { nc.Domain.Min };
-                var sortedSplits = new List<double>(splitParams);
-                sortedSplits.Sort();
-                tNodes.AddRange(sortedSplits);
-                tNodes.Add(nc.Domain.Max);
-
-                PolyCurve resultPc = new PolyCurve();
-                for (int i = 0; i < tNodes.Count - 1; i++)
+                List<double> CollectInteriorSplits(NurbsCurve targetNc)
                 {
-                    Curve seg = nc.Trim(new Interval(tNodes[i], tNodes[i + 1]));
-                    if (seg != null)
+                    var found = new HashSet<double>();
+                    double[] spans = targetNc.SpanVector();
+                    if (spans != null && spans.Length > 2)
                     {
-                        AppendSegmentSafe(resultPc, seg);
-                        seg.Dispose();
+                        for (int i = 1; i < spans.Length - 1; i++)
+                        {
+                            double t = spans[i];
+                            if (NeedsSplitAt(targetNc, t, t))
+                                found.Add(t);
+                        }
                     }
+                    var sorted = new List<double>(found);
+                    sorted.Sort();
+                    return sorted;
                 }
 
-                return resultPc;
+                List<double> sortedSplits = CollectInteriorSplits(nc);
+                if (sortedSplits.Count == 0) return curve;
+
+                NurbsCurve trimSource = nc;
+                NurbsCurve shiftedClosed = null;
+
+                try
+                {
+                    // If closed and the current seam is smooth, shift the seam onto the first split knot
+                    // so trimming does not introduce an artificial segment break at the smooth seam.
+                    if (nc.IsClosed && !NeedsSplitAt(nc, nc.Domain.Max, nc.Domain.Min))
+                    {
+                        shiftedClosed = (NurbsCurve)nc.Duplicate();
+                        if (shiftedClosed != null && shiftedClosed.ChangeClosedCurveSeam(sortedSplits[0]))
+                        {
+                            if (sortedSplits.Count == 1)
+                            {
+                                NurbsCurve singleOut = shiftedClosed;
+                                shiftedClosed = null;
+                                return singleOut;
+                            }
+
+                            trimSource = shiftedClosed;
+                            sortedSplits = CollectInteriorSplits(trimSource);
+                            if (sortedSplits.Count == 0)
+                            {
+                                NurbsCurve singleOut = shiftedClosed;
+                                shiftedClosed = null;
+                                return singleOut;
+                            }
+                        }
+                    }
+
+                    List<double> tNodes = new List<double> { trimSource.Domain.Min };
+                    tNodes.AddRange(sortedSplits);
+                    tNodes.Add(trimSource.Domain.Max);
+
+                    PolyCurve resultPc = new PolyCurve();
+                    for (int i = 0; i < tNodes.Count - 1; i++)
+                    {
+                        Curve seg = trimSource.Trim(new Interval(tNodes[i], tNodes[i + 1]));
+                        if (seg != null)
+                        {
+                            AppendSegmentSafe(resultPc, seg);
+                            seg.Dispose();
+                        }
+                    }
+
+                    if (curve.IsClosed && !resultPc.IsClosed)
+                        resultPc.MakeClosed(Math.Max(docAbsTol * 2.1, 1e-5));
+
+                    return resultPc;
+                }
+                finally
+                {
+                    shiftedClosed?.Dispose();
+                }
             }
             finally
             {

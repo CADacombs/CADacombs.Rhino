@@ -27,20 +27,26 @@ namespace CADacombs.Core.Curves
             double devTol,
             double minNewCrvLen,
             double arcBulgeTol,
-            bool onlySplitAtFullyMultipleKnots)
+            bool onlySplitAtFullyMultipleKnots,
+            double minKinkAngleDeg = -1.0)
         {
             if (ncIn == null) return null;
 
+            bool enforceMinKink = minKinkAngleDeg >= 0.0;
             List<double> tNodesList = new List<double> { ncIn.Domain.Min };
 
             for (int k = ncIn.Degree; k < ncIn.Knots.Count - ncIn.Degree; k++)
             {
                 double t = ncIn.Knots[k];
-                if (onlySplitAtFullyMultipleKnots)
+                if (tNodesList.Contains(t)) continue;
+
+                if (onlySplitAtFullyMultipleKnots && ncIn.Knots.KnotMultiplicity(k) < ncIn.Degree)
                 {
-                    if (ncIn.Knots.KnotMultiplicity(k) < ncIn.Degree) continue; 
+                    if (!enforceMinKink || !IsHardKinkAtParameter(ncIn, t, minKinkAngleDeg))
+                        continue;
                 }
-                if (!tNodesList.Contains(t)) tNodesList.Add(t);
+
+                tNodesList.Add(t);
             }
 
             if (!tNodesList.Contains(ncIn.Domain.Max)) tNodesList.Add(ncIn.Domain.Max);
@@ -52,22 +58,41 @@ namespace CADacombs.Core.Curves
                 atomicSegs[i] = ncIn.Trim(new Interval(tNodes[i], tNodes[i + 1]));
             }
 
+            bool[] hasHardKinkBefore = new bool[atomicSegs.Length];
+            if (enforceMinKink)
+            {
+                for (int i = 1; i < atomicSegs.Length; i++)
+                {
+                    hasHardKinkBefore[i] = IsHardKinkBetweenSegments(atomicSegs[i - 1], atomicSegs[i], minKinkAngleDeg);
+                }
+            }
+
             bool[] isSegWithinTol = new bool[atomicSegs.Length];
             for (int i = 0; i < atomicSegs.Length; i++)
             {
                 if (atomicSegs[i] == null) continue;
                 var eval = evaluator(atomicSegs[i]);
-                isSegWithinTol[i] = (eval.Converted != null && IsWithinDeviationTolerance(atomicSegs[i], eval.Converted, eval.Deviation, tolByRatio, tolRatio, devTol));
+                isSegWithinTol[i] = (eval.Converted != null &&
+                                     IsWithinDeviationTolerance(atomicSegs[i], eval.Converted, eval.Deviation, tolByRatio, tolRatio, devTol));
+                if (eval.Converted != null && !ReferenceEquals(eval.Converted, atomicSegs[i]) && !ReferenceEquals(eval.Converted, ncIn))
+                {
+                    eval.Converted.Dispose();
+                }
             }
 
-            if (!isSegWithinTol.Contains(true)) return null; 
+            if (!isSegWithinTol.Contains(true))
+            {
+                for (int i = 0; i < atomicSegs.Length; i++)
+                    atomicSegs[i]?.Dispose();
+                return null;
+            }
 
             List<Block> blocks = new List<Block>();
             int segIdx = 0;
 
             while (segIdx < atomicSegs.Length)
             {
-                RhinoApp.Wait(); 
+                RhinoApp.Wait();
 
                 if (!isSegWithinTol[segIdx] || atomicSegs[segIdx] == null)
                 {
@@ -82,18 +107,32 @@ namespace CADacombs.Core.Curves
 
                 for (j = segIdx; j < atomicSegs.Length; j++)
                 {
+                    if (j > segIdx && enforceMinKink && hasHardKinkBefore[j]) break;
                     if (!isSegWithinTol[j] || atomicSegs[j] == null) break;
 
                     Curve concatSeg = ncIn.Trim(new Interval(tNodes[segIdx], tNodes[j + 1]));
-                    if (concatSeg == null) break; 
+                    if (concatSeg == null) break;
 
                     var eval = evaluator(concatSeg);
-                    if (eval.Converted != null && IsWithinDeviationTolerance(concatSeg, eval.Converted, eval.Deviation, tolByRatio, tolRatio, devTol))
+                    if (eval.Converted != null &&
+                        IsWithinDeviationTolerance(concatSeg, eval.Converted, eval.Deviation, tolByRatio, tolRatio, devTol))
                     {
+                        if (lastValidSeg != null && !ReferenceEquals(lastValidSeg, eval.Converted) && !ReferenceEquals(lastValidSeg, ncIn))
+                            lastValidSeg.Dispose();
+
                         lastValidSeg = eval.Converted;
                         lastValidDev = eval.Deviation;
+
+                        if (!ReferenceEquals(concatSeg, lastValidSeg))
+                            concatSeg.Dispose();
                     }
-                    else break;
+                    else
+                    {
+                        if (eval.Converted != null && !ReferenceEquals(eval.Converted, concatSeg) && !ReferenceEquals(eval.Converted, ncIn))
+                            eval.Converted.Dispose();
+                        concatSeg.Dispose();
+                        break;
+                    }
                 }
 
                 if (lastValidSeg != null)
@@ -109,27 +148,54 @@ namespace CADacombs.Core.Curves
                 }
             }
 
-            // Closed Curve Seam Healing
-            if (ncIn.IsClosed && blocks.Count > 1 && blocks[0].IsValid && blocks[blocks.Count - 1].IsValid)
+            // Closed Curve Seam Healing (skipped if the closed seam itself is an intentional >= minKinkAngleDeg corner)
+            bool seamIsHardKink = enforceMinKink &&
+                                  ncIn.IsClosed &&
+                                  atomicSegs.Length >= 2 &&
+                                  IsHardKinkBetweenSegments(atomicSegs[atomicSegs.Length - 1], atomicSegs[0], minKinkAngleDeg);
+
+            if (ncIn.IsClosed && !seamIsHardKink && blocks.Count > 1 && blocks[0].IsValid && blocks[blocks.Count - 1].IsValid)
             {
                 Curve startOriginal = ncIn.Trim(new Interval(tNodes[blocks[0].StartIdx], tNodes[blocks[0].EndIdx]));
                 Curve endOriginal = ncIn.Trim(new Interval(tNodes[blocks[blocks.Count - 1].StartIdx], tNodes[blocks[blocks.Count - 1].EndIdx]));
-                
+
                 if (startOriginal != null && endOriginal != null)
                 {
                     var joined = Curve.JoinCurves(new[] { endOriginal, startOriginal });
                     if (joined != null && joined.Length == 1)
                     {
                         var eval = evaluator(joined[0]);
-                        if (eval.Converted != null && IsWithinDeviationTolerance(joined[0], eval.Converted, eval.Deviation, tolByRatio, tolRatio, devTol))
+                        if (eval.Converted != null &&
+                            IsWithinDeviationTolerance(joined[0], eval.Converted, eval.Deviation, tolByRatio, tolRatio, devTol))
                         {
+                            if (blocks[0].ConvertedCurve != null && !ReferenceEquals(blocks[0].ConvertedCurve, ncIn))
+                                blocks[0].ConvertedCurve.Dispose();
+                            if (blocks[blocks.Count - 1].ConvertedCurve != null && !ReferenceEquals(blocks[blocks.Count - 1].ConvertedCurve, ncIn))
+                                blocks[blocks.Count - 1].ConvertedCurve.Dispose();
+
                             blocks[0].StartIdx = blocks[blocks.Count - 1].StartIdx;
                             blocks[0].ConvertedCurve = eval.Converted;
                             blocks[0].Dev = eval.Deviation;
                             blocks.RemoveAt(blocks.Count - 1);
+
+                            if (!ReferenceEquals(joined[0], eval.Converted))
+                                joined[0].Dispose();
+                        }
+                        else
+                        {
+                            if (eval.Converted != null && !ReferenceEquals(eval.Converted, joined[0]) && !ReferenceEquals(eval.Converted, ncIn))
+                                eval.Converted.Dispose();
+                            joined[0].Dispose();
                         }
                     }
+                    else if (joined != null)
+                    {
+                        foreach (var jc in joined) jc?.Dispose();
+                    }
                 }
+
+                startOriginal?.Dispose();
+                endOriginal?.Dispose();
             }
 
             List<Curve> finalSegments = new List<Curve>();
@@ -138,7 +204,7 @@ namespace CADacombs.Core.Curves
             foreach (var block in blocks)
             {
                 // Final Threshold Checks applied ONLY to the fully assembled segments
-                bool accept = block.IsValid && block.ConvertedCurve.GetLength() >= minNewCrvLen;
+                bool accept = block.IsValid && block.ConvertedCurve != null && block.ConvertedCurve.GetLength() >= minNewCrvLen;
 
                 if (accept && arcBulgeTol > 0.0 && block.ConvertedCurve is ArcCurve arc)
                 {
@@ -153,24 +219,84 @@ namespace CADacombs.Core.Curves
                 }
                 else
                 {
-                    Curve fallback;
-                    if (block.StartIdx > block.EndIdx) // It wrapped across the seam
+                    if (block.IsValid && block.ConvertedCurve != null && !ReferenceEquals(block.ConvertedCurve, ncIn))
+                    {
+                        bool isAtomicRef = false;
+                        for (int i = 0; i < atomicSegs.Length; i++)
+                        {
+                            if (ReferenceEquals(block.ConvertedCurve, atomicSegs[i]))
+                            {
+                                isAtomicRef = true;
+                                break;
+                            }
+                        }
+                        if (!isAtomicRef)
+                            block.ConvertedCurve.Dispose();
+                    }
+
+                    Curve fallback = null;
+                    if (block.StartIdx > block.EndIdx) // Wrapped across the closed seam
                     {
                         Curve p1 = ncIn.Trim(new Interval(tNodes[block.StartIdx], tNodes[tNodes.Length - 1]));
                         Curve p2 = ncIn.Trim(new Interval(tNodes[0], tNodes[block.EndIdx]));
-                        fallback = Curve.JoinCurves(new[] { p1, p2 })?[0] ?? p1;
+                        var joinedFallback = (p1 != null && p2 != null) ? Curve.JoinCurves(new[] { p1, p2 }) : null;
+                        if (joinedFallback != null && joinedFallback.Length > 0)
+                        {
+                            fallback = joinedFallback[0];
+                            for (int k = 1; k < joinedFallback.Length; k++)
+                                joinedFallback[k]?.Dispose();
+                            p1?.Dispose();
+                            p2?.Dispose();
+                        }
+                        else
+                        {
+                            fallback = p1;
+                            p2?.Dispose();
+                        }
                     }
                     else
                     {
                         fallback = ncIn.Trim(new Interval(tNodes[block.StartIdx], tNodes[block.EndIdx]));
                     }
-                    
+
                     if (fallback != null) finalSegments.Add(fallback);
                 }
             }
 
+            for (int i = 0; i < atomicSegs.Length; i++)
+            {
+                if (atomicSegs[i] != null && !finalSegments.Contains(atomicSegs[i]))
+                    atomicSegs[i].Dispose();
+            }
+
             double maxDev = tolsUsed.Count > 0 ? tolsUsed.Max() : 0.0;
             return (finalSegments.ToArray(), maxDev);
+        }
+
+        private static bool IsHardKinkAtParameter(Curve crv, double t, double minKinkAngleDeg)
+        {
+            if (crv == null) return true;
+
+            var vBelow = ContinuityUtils.GetContinuityVectorsAt(crv, t, CurveEvaluationSide.Below);
+            var vAbove = ContinuityUtils.GetContinuityVectorsAt(crv, t, CurveEvaluationSide.Above);
+            if (vBelow.Tangent.IsTiny() || vAbove.Tangent.IsTiny())
+                return true;
+
+            double angDeg = RhinoMath.ToDegrees(Vector3d.VectorAngle(vBelow.Tangent, vAbove.Tangent));
+            return angDeg >= minKinkAngleDeg;
+        }
+
+        private static bool IsHardKinkBetweenSegments(Curve prevSeg, Curve nextSeg, double minKinkAngleDeg)
+        {
+            if (prevSeg == null || nextSeg == null) return true;
+
+            var vPrev = ContinuityUtils.GetContinuityVectorsAt(prevSeg, prevSeg.Domain.T1, CurveEvaluationSide.Below);
+            var vNext = ContinuityUtils.GetContinuityVectorsAt(nextSeg, nextSeg.Domain.T0, CurveEvaluationSide.Above);
+            if (vPrev.Tangent.IsTiny() || vNext.Tangent.IsTiny())
+                return true;
+
+            double angDeg = RhinoMath.ToDegrees(Vector3d.VectorAngle(vPrev.Tangent, vNext.Tangent));
+            return angDeg >= minKinkAngleDeg;
         }
 
         private static bool IsWithinDeviationTolerance(Curve original, Curve converted, double dev, bool tolByRatio, double tolRatio, double devTol)

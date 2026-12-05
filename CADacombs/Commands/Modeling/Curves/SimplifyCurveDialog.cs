@@ -21,10 +21,9 @@ namespace CADacombs.Commands.Modeling.Curves
         private const int MaxPreviewCacheEntries = 32;
         private const string OriginalCacheKey = "__ORIGINAL__";
 
-        // Session-only (static, non-persistent) diagnostics, delete-input, and window height state
+        // Session-only (static, non-persistent) diagnostics and window height state
         public static bool ReportToClipboard { get; set; } = true;
         public static bool PrintDebugLog { get; set; } = false;
-        public static bool DeleteInputOption { get; set; } = true;
 
         private static int _sessionWindowHeight = -1;
 
@@ -34,6 +33,7 @@ namespace CADacombs.Commands.Modeling.Curves
         private Control _topSection;
         private TextBox _txtDistTol;
         private TextBox _txtMinSegLen;
+        private TextBox _txtMinKinkAngle;
         private DropDown _dropPriority;
 
         // 2-row (2x2) tab strip + fixed-height framed tab content host
@@ -74,7 +74,6 @@ namespace CADacombs.Commands.Modeling.Curves
         private CheckBox _chkSmoothJoints;
         private DropDown _dropSmoothMode;
         private DropDown _dropSmoothOpenEnds;
-        private TextBox _txtMinKinkAngle;
         private DropDown _dropSmoothLineMode;
         private DropDown _dropSmoothArcMode;
         private DropDown _dropSmoothNurbsMode;
@@ -482,6 +481,12 @@ namespace CADacombs.Commands.Modeling.Curves
             };
             _txtMinSegLen = new TextBox { Text = SimplifyCrvOptions.MinSegmentLength.ToString("G") };
 
+            _txtMinKinkAngle = new TextBox
+            {
+                Text = SimplifyCrvOptions.MinKinkAngle.ToString("G"),
+                ToolTip = "Minimum kink angle (degrees) preserved as an intentional corner across simplification and joint smoothing."
+            };
+
             _dropPriority = new DropDown
             {
                 ToolTip = "Choose whether curve simplification or joint continuity takes precedence when both cannot fit within Max dist deviation."
@@ -568,8 +573,6 @@ namespace CADacombs.Commands.Modeling.Curves
             _dropSmoothOpenEnds.Items.Add("Tangency");
             _dropSmoothOpenEnds.Items.Add("Curvature");
             _dropSmoothOpenEnds.SelectedIndex = Math.Max(0, Math.Min(3, SimplifyCrvOptions.SmoothPreserveOpenEnds));
-
-            _txtMinKinkAngle = new TextBox { Text = SimplifyCrvOptions.MinKinkAngle.ToString("G") };
 
             _dropSmoothLineMode = new DropDown();
             _dropSmoothLineMode.Items.Add("Lock");
@@ -821,6 +824,10 @@ namespace CADacombs.Commands.Modeling.Curves
                 new TableCell(_txtMinSegLen, true)
             ));
             topGrid.Rows.Add(new TableRow(
+                new TableCell(new Label { Text = "Min kink (°)", VerticalAlignment = VerticalAlignment.Center, ToolTip = "Minimum kink angle (degrees) preserved as an intentional corner across simplification and joint smoothing." }, false),
+                new TableCell(_txtMinKinkAngle, true)
+            ));
+            topGrid.Rows.Add(new TableRow(
                 new TableCell(new Label { Text = "Priority", VerticalAlignment = VerticalAlignment.Center, ToolTip = "Choose whether curve simplification or joint continuity takes precedence when both cannot fit within Max dist deviation." }, false),
                 new TableCell(_dropPriority, true)
             ));
@@ -924,7 +931,6 @@ namespace CADacombs.Commands.Modeling.Curves
             var smoothGrid = new TableLayout { Spacing = new Size(5, 3) };
             smoothGrid.Rows.Add(new TableRow(new TableCell(_chkSmoothJoints, false), new TableCell(_dropSmoothMode, true)));
             smoothGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Open ends", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_dropSmoothOpenEnds, true)));
-            smoothGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Min kink (°)", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_txtMinKinkAngle, true)));
             smoothGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Lines", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_dropSmoothLineMode, true)));
             smoothGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "Arcs", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_dropSmoothArcMode, true)));
             smoothGrid.Rows.Add(new TableRow(new TableCell(new Label { Text = "NURBS", VerticalAlignment = VerticalAlignment.Center }, false), new TableCell(_dropSmoothNurbsMode, true)));
@@ -1440,12 +1446,8 @@ namespace CADacombs.Commands.Modeling.Curves
                     return val;
                 }
 
-                double defaultAngle = RhinoDoc.ActiveDoc != null
-                    ? RhinoDoc.ActiveDoc.ModelAngleToleranceDegrees
-                    : 1.0;
-
                 ProcessBox(_txtDistTol, SimplifyCrvOptions.GetDefaultDistTol());
-                ProcessBox(_txtMinKinkAngle, defaultAngle);
+                ProcessBox(_txtMinKinkAngle, 5.0);
                 ProcessBox(_txtLineDistTol, SimplifyCrvOptions.GetDefaultLineTol());
                 ProcessBox(_txtArcBulgeTol, SimplifyCrvOptions.GetDefaultArcBulgeTol());
                 ProcessBox(_txtMinSegLen, SimplifyCrvOptions.GetDefaultMinSegLength());
@@ -1476,9 +1478,15 @@ namespace CADacombs.Commands.Modeling.Curves
         {
             bool globalEnabled = _rblConversionState.SelectedKey == "On";
 
+            bool hasTypeConversion = (_chkSpansToLines.Checked ?? false) ||
+                                     (_chkSpansToArcs.Checked ?? false) ||
+                                     (_chkSpansToBeziers.Checked ?? false) ||
+                                     (_chkMakeUniform.Checked ?? false);
+
             _txtDistTol.Enabled = globalEnabled;
             _txtMinSegLen.Enabled = globalEnabled;
-            _dropPriority.Enabled = globalEnabled;
+            _txtMinKinkAngle.Enabled = globalEnabled;
+            _dropPriority.Enabled = globalEnabled && hasTypeConversion;
 
             _chkSpansToLines.Enabled = globalEnabled;
             _chkSpansToArcs.Enabled = globalEnabled;
@@ -1506,7 +1514,6 @@ namespace CADacombs.Commands.Modeling.Curves
             bool smoothEnabled = globalEnabled && (_chkSmoothJoints.Checked ?? false);
             _dropSmoothMode.Enabled = smoothEnabled;
             _dropSmoothOpenEnds.Enabled = smoothEnabled;
-            _txtMinKinkAngle.Enabled = smoothEnabled;
             _dropSmoothLineMode.Enabled = smoothEnabled;
             _dropSmoothArcMode.Enabled = smoothEnabled;
             _dropSmoothNurbsMode.Enabled = smoothEnabled;
@@ -1591,8 +1598,7 @@ namespace CADacombs.Commands.Modeling.Curves
 
             SimplifyCrvOptions.MergePolylines = _chkPolylineOutput.Checked ?? false;
 
-            // Session-only static diagnostics, delete-input, and height state (not persisted to Rhino settings)
-            DeleteInputOption = _chkDeleteInput.Checked ?? true;
+            // Session-only static diagnostics and height state (not persisted to Rhino settings)
             ReportToClipboard = _chkReportToClipboard.Checked ?? true;
             PrintDebugLog = _chkDebug.Checked ?? false;
             if (this.Height >= this.MinimumSize.Height)
@@ -1665,10 +1671,10 @@ namespace CADacombs.Commands.Modeling.Curves
             sb.AppendLine("=== CADacombs ccSimplifyCrv Report (v0.2.12-alpha) ===");
             sb.AppendLine($"Doc      : AbsTol={docAbsTol:G} | AngleTol={docAngTol:G} deg | Units={units} | InputCurves={_inputCurves.Count}");
             string priorityName = _dropPriority.SelectedIndex == 1 ? "JointContinuity" : "SimplerCurveTypes";
-            sb.AppendLine($"Global   : Mode={(_rblConversionState.SelectedKey == "On" ? "Apply" : "Original")} | MaxDistDev={_txtDistTol.Text} | MinSegLen={_txtMinSegLen.Text} | Priority={priorityName} | DeleteInput={OnOff(_chkDeleteInput)} | Thk={GetPreviewThickness()} | T/O={GetPreviewTimeoutSec()}s");
+            sb.AppendLine($"Global   : Mode={(_rblConversionState.SelectedKey == "On" ? "Apply" : "Original")} | MaxDistDev={_txtDistTol.Text} | MinSegLen={_txtMinSegLen.Text} | MinKink={_txtMinKinkAngle.Text} deg | Priority={priorityName} | DeleteInput={OnOff(_chkDeleteInput)} | Thk={GetPreviewThickness()} | T/O={GetPreviewTimeoutSec()}s");
             sb.AppendLine($"Analytic : Lines={OnOff(_chkSpansToLines)} (Tol={_txtLineDistTol.Text}) | Arcs={OnOff(_chkSpansToArcs)} (MinBulge={_txtArcBulgeTol.Text}) | MergePolylines={OnOff(_chkPolylineOutput)}");
             sb.AppendLine($"NURBS    : Beziers={OnOff(_chkSpansToBeziers)} [{string.Join(",", bezDegs)}] | MakeUniform={OnOff(_chkMakeUniform)} [{string.Join(",", uniDegs)}] | KnotSplit={SafeName(knotSplitNames, _dropKnotSplit.SelectedIndex)}");
-            sb.AppendLine($"Joints   : Smooth={OnOff(_chkSmoothJoints)} ({SafeName(smoothModeNames, _dropSmoothMode.SelectedIndex)}) | OpenEnds={SafeName(openEndNames, _dropSmoothOpenEnds.SelectedIndex)} | MinKink={_txtMinKinkAngle.Text} deg");
+            sb.AppendLine($"Joints   : Smooth={OnOff(_chkSmoothJoints)} ({SafeName(smoothModeNames, _dropSmoothMode.SelectedIndex)}) | OpenEnds={SafeName(openEndNames, _dropSmoothOpenEnds.SelectedIndex)}");
             sb.AppendLine($"           Lines={SafeName(lineModeNames, _dropSmoothLineMode.SelectedIndex)} | Arcs={SafeName(arcModeNames, _dropSmoothArcMode.SelectedIndex)} | NURBS={SafeName(nurbsModeNames, _dropSmoothNurbsMode.SelectedIndex)} | Incr={incrNames[incrIdx]}");
             sb.AppendLine($"           RejectInflections={OnOff(_chkSmoothPreventInflections)} | PreserveKnotCont={OnOff(_chkSmoothPreserveInternalCont)} (thru {(_rbSmoothIntG3.Checked ? "G3" : "G2")})");
             sb.AppendLine($"Diag     : Clipboard={OnOff(_chkReportToClipboard)} | DebugLog={OnOff(_chkDebug)}");
@@ -1836,11 +1842,17 @@ namespace CADacombs.Commands.Modeling.Curves
             var inv = CultureInfo.InvariantCulture;
             double distTol = double.Parse(_txtDistTol.Text);
             double minSegLen = double.Parse(_txtMinSegLen.Text);
+            double minKink = double.Parse(_txtMinKinkAngle.Text);
+            bool hasTypeConversion = (_chkSpansToLines.Checked == true) ||
+                                     (_chkSpansToArcs.Checked == true) ||
+                                     (_chkSpansToBeziers.Checked == true) ||
+                                     (_chkMakeUniform.Checked == true);
 
-            var sb = new StringBuilder(144);
+            var sb = new StringBuilder(160);
             sb.Append("D:").Append(distTol.ToString("R", inv));
             sb.Append("|M:").Append(minSegLen.ToString("R", inv));
-            sb.Append("|PR:").Append(_dropPriority.SelectedIndex);
+            sb.Append("|MK:").Append(minKink.ToString("R", inv));
+            sb.Append("|PR:").Append(hasTypeConversion ? _dropPriority.SelectedIndex.ToString(inv) : "na");
 
             if (_chkSpansToLines.Checked == true)
             {
@@ -1896,13 +1908,11 @@ namespace CADacombs.Commands.Modeling.Curves
 
             if (_chkSmoothJoints.Checked == true)
             {
-                double minKink = double.Parse(_txtMinKinkAngle.Text);
                 int lm = _dropSmoothLineMode.SelectedIndex;
                 int am = _dropSmoothArcMode.SelectedIndex;
                 int nm = _dropSmoothNurbsMode.SelectedIndex;
                 sb.Append("|J:").Append(_dropSmoothMode.SelectedIndex)
                   .Append(':').Append(_dropSmoothOpenEnds.SelectedIndex)
-                  .Append(':').Append(minKink.ToString("R", inv))
                   .Append(':').Append(lm)
                   .Append(':').Append(am)
                   .Append(':').Append(nm);
