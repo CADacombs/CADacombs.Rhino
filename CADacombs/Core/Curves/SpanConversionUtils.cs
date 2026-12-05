@@ -28,7 +28,8 @@ namespace CADacombs.Core.Curves
             double minNewCrvLen,
             double arcBulgeTol,
             bool onlySplitAtFullyMultipleKnots,
-            double minKinkAngleDeg = -1.0)
+            double minKinkAngleDeg = -1.0,
+            IList<Curve> sourcePolySegments = null)
         {
             if (ncIn == null) return null;
 
@@ -82,9 +83,19 @@ namespace CADacombs.Core.Curves
 
             if (!isSegWithinTol.Contains(true))
             {
-                for (int i = 0; i < atomicSegs.Length; i++)
-                    atomicSegs[i]?.Dispose();
+                DisposeAtomicSegments(atomicSegs, null);
                 return null;
+            }
+
+            // Map original PolyCurve segment boundaries onto tNodes indices (when ncIn came from a multi-segment PolyCurve batch)
+            int[] polySegNodeBounds = null;
+            HashSet<int> polyBoundaryNodeSet = null;
+            if (sourcePolySegments != null && sourcePolySegments.Count > 1 &&
+                TryMapPolySegmentBoundaries(ncIn, tNodes, atomicSegs, sourcePolySegments, out polySegNodeBounds))
+            {
+                polyBoundaryNodeSet = new HashSet<int>();
+                for (int m = 1; m < polySegNodeBounds.Length - 1; m++)
+                    polyBoundaryNodeSet.Add(polySegNodeBounds[m]);
             }
 
             List<Block> blocks = new List<Block>();
@@ -96,7 +107,7 @@ namespace CADacombs.Core.Curves
 
                 if (!isSegWithinTol[segIdx] || atomicSegs[segIdx] == null)
                 {
-                    blocks.Add(new Block { StartIdx = segIdx, EndIdx = segIdx + 1, IsValid = false, ConvertedCurve = atomicSegs[segIdx], Dev = 0.0 });
+                    blocks.Add(new Block { StartIdx = segIdx, EndIdx = segIdx + 1, IsValid = false, ConvertedCurve = null, Dev = 0.0 });
                     segIdx++;
                     continue;
                 }
@@ -137,13 +148,12 @@ namespace CADacombs.Core.Curves
 
                 if (lastValidSeg != null)
                 {
-                    // Fixed Indexing: Maps strictly to j without overflowing
                     blocks.Add(new Block { StartIdx = segIdx, EndIdx = j, IsValid = true, ConvertedCurve = lastValidSeg, Dev = lastValidDev });
                     segIdx = j;
                 }
                 else
                 {
-                    blocks.Add(new Block { StartIdx = segIdx, EndIdx = segIdx + 1, IsValid = false, ConvertedCurve = atomicSegs[segIdx], Dev = 0.0 });
+                    blocks.Add(new Block { StartIdx = segIdx, EndIdx = segIdx + 1, IsValid = false, ConvertedCurve = null, Dev = 0.0 });
                     segIdx++;
                 }
             }
@@ -168,10 +178,8 @@ namespace CADacombs.Core.Curves
                         if (eval.Converted != null &&
                             IsWithinDeviationTolerance(joined[0], eval.Converted, eval.Deviation, tolByRatio, tolRatio, devTol))
                         {
-                            if (blocks[0].ConvertedCurve != null && !ReferenceEquals(blocks[0].ConvertedCurve, ncIn))
-                                blocks[0].ConvertedCurve.Dispose();
-                            if (blocks[blocks.Count - 1].ConvertedCurve != null && !ReferenceEquals(blocks[blocks.Count - 1].ConvertedCurve, ncIn))
-                                blocks[blocks.Count - 1].ConvertedCurve.Dispose();
+                            DisposeConvertedIfOwned(blocks[0].ConvertedCurve, ncIn, atomicSegs);
+                            DisposeConvertedIfOwned(blocks[blocks.Count - 1].ConvertedCurve, ncIn, atomicSegs);
 
                             blocks[0].StartIdx = blocks[blocks.Count - 1].StartIdx;
                             blocks[0].ConvertedCurve = eval.Converted;
@@ -198,14 +206,20 @@ namespace CADacombs.Core.Curves
                 endOriginal?.Dispose();
             }
 
-            List<Curve> finalSegments = new List<Curve>();
-            List<double> tolsUsed = new List<double>();
+            // Validate final length & arc-bulge thresholds BEFORE coalescing unconverted blocks
+            var validatedBlocks = new List<Block>(blocks.Count + 1);
+            Block deferredWrappedTail = null;
+            bool anyAccepted = false;
 
             foreach (var block in blocks)
             {
-                // Final Threshold Checks applied ONLY to the fully assembled segments
-                bool accept = block.IsValid && block.ConvertedCurve != null && block.ConvertedCurve.GetLength() >= minNewCrvLen;
+                if (!block.IsValid)
+                {
+                    validatedBlocks.Add(block);
+                    continue;
+                }
 
+                bool accept = block.ConvertedCurve != null && block.ConvertedCurve.GetLength() >= minNewCrvLen;
                 if (accept && arcBulgeTol > 0.0 && block.ConvertedCurve is ArcCurve arc)
                 {
                     double sagitta = arc.Radius * (1.0 - Math.Cos(arc.AngleRadians / 2.0));
@@ -214,66 +228,250 @@ namespace CADacombs.Core.Curves
 
                 if (accept)
                 {
-                    finalSegments.Add(block.ConvertedCurve);
-                    tolsUsed.Add(block.Dev);
+                    anyAccepted = true;
+                    validatedBlocks.Add(block);
                 }
                 else
                 {
-                    if (block.IsValid && block.ConvertedCurve != null && !ReferenceEquals(block.ConvertedCurve, ncIn))
+                    DisposeConvertedIfOwned(block.ConvertedCurve, ncIn, atomicSegs);
+                    if (block.StartIdx > block.EndIdx)
                     {
-                        bool isAtomicRef = false;
-                        for (int i = 0; i < atomicSegs.Length; i++)
-                        {
-                            if (ReferenceEquals(block.ConvertedCurve, atomicSegs[i]))
-                            {
-                                isAtomicRef = true;
-                                break;
-                            }
-                        }
-                        if (!isAtomicRef)
-                            block.ConvertedCurve.Dispose();
-                    }
-
-                    Curve fallback = null;
-                    if (block.StartIdx > block.EndIdx) // Wrapped across the closed seam
-                    {
-                        Curve p1 = ncIn.Trim(new Interval(tNodes[block.StartIdx], tNodes[tNodes.Length - 1]));
-                        Curve p2 = ncIn.Trim(new Interval(tNodes[0], tNodes[block.EndIdx]));
-                        var joinedFallback = (p1 != null && p2 != null) ? Curve.JoinCurves(new[] { p1, p2 }) : null;
-                        if (joinedFallback != null && joinedFallback.Length > 0)
-                        {
-                            fallback = joinedFallback[0];
-                            for (int k = 1; k < joinedFallback.Length; k++)
-                                joinedFallback[k]?.Dispose();
-                            p1?.Dispose();
-                            p2?.Dispose();
-                        }
-                        else
-                        {
-                            fallback = p1;
-                            p2?.Dispose();
-                        }
+                        // Wrapped seam block rejected: split back into head [0, EndIdx] and deferred tail [StartIdx, M]
+                        validatedBlocks.Add(new Block { StartIdx = 0, EndIdx = block.EndIdx, IsValid = false });
+                        deferredWrappedTail = new Block { StartIdx = block.StartIdx, EndIdx = atomicSegs.Length, IsValid = false };
                     }
                     else
                     {
-                        fallback = ncIn.Trim(new Interval(tNodes[block.StartIdx], tNodes[block.EndIdx]));
+                        validatedBlocks.Add(new Block { StartIdx = block.StartIdx, EndIdx = block.EndIdx, IsValid = false });
                     }
-
-                    if (fallback != null) finalSegments.Add(fallback);
                 }
             }
 
-            for (int i = 0; i < atomicSegs.Length; i++)
+            if (deferredWrappedTail != null)
+                validatedBlocks.Add(deferredWrappedTail);
+
+            if (!anyAccepted)
             {
-                if (atomicSegs[i] != null && !finalSegments.Contains(atomicSegs[i]))
-                    atomicSegs[i].Dispose();
+                DisposeAtomicSegments(atomicSegs, null);
+                return null;
             }
+
+            // Coalesce consecutive unconverted (!IsValid) blocks so multi-span curves are never shattered at internal knots,
+            // while respecting original PolyCurve segment boundaries when sourcePolySegments is provided.
+            var coalescedBlocks = new List<Block>(validatedBlocks.Count);
+            foreach (var blk in validatedBlocks)
+            {
+                if (!blk.IsValid && coalescedBlocks.Count > 0)
+                {
+                    Block prev = coalescedBlocks[coalescedBlocks.Count - 1];
+                    bool crossesPolyBoundary = polyBoundaryNodeSet != null && polyBoundaryNodeSet.Contains(blk.StartIdx);
+                    if (!prev.IsValid && prev.EndIdx == blk.StartIdx && !crossesPolyBoundary)
+                    {
+                        prev.EndIdx = blk.EndIdx;
+                        continue;
+                    }
+                }
+                coalescedBlocks.Add(blk);
+            }
+
+            // If a single closed NurbsCurve had an arbitrary smooth seam inside an unconverted region, heal across the seam
+            Curve wrappedUnconvertedTail = null;
+            if (ncIn.IsClosed && !seamIsHardKink && polyBoundaryNodeSet == null &&
+                coalescedBlocks.Count > 1 && !coalescedBlocks[0].IsValid && !coalescedBlocks[coalescedBlocks.Count - 1].IsValid)
+            {
+                int e0 = coalescedBlocks[0].EndIdx;
+                int sLast = coalescedBlocks[coalescedBlocks.Count - 1].StartIdx;
+                var seamShifted = (NurbsCurve)ncIn.Duplicate();
+                if (seamShifted != null)
+                {
+                    Point3d ptTailStart = ncIn.PointAt(tNodes[sLast]);
+                    Point3d ptHeadEnd = ncIn.PointAt(tNodes[e0]);
+                    if (seamShifted.ChangeClosedCurveSeam(tNodes[e0]) &&
+                        seamShifted.ClosestPoint(ptTailStart, out double tWrapStart) &&
+                        seamShifted.PointAt(tWrapStart).DistanceTo(ptTailStart) <= 1e-5)
+                    {
+                        Curve candWrap = seamShifted.Trim(new Interval(tWrapStart, seamShifted.Domain.Max));
+                        if (candWrap != null && candWrap.IsValid &&
+                            candWrap.PointAtStart.DistanceTo(ptTailStart) <= 1e-4 &&
+                            candWrap.PointAtEnd.DistanceTo(ptHeadEnd) <= 1e-4)
+                        {
+                            wrappedUnconvertedTail = candWrap;
+                            coalescedBlocks.RemoveAt(0);
+                        }
+                        else
+                        {
+                            candWrap?.Dispose();
+                        }
+                    }
+                    seamShifted.Dispose();
+                }
+            }
+
+            List<Curve> finalSegments = new List<Curve>(coalescedBlocks.Count);
+            List<double> tolsUsed = new List<double>();
+
+            for (int bIdx = 0; bIdx < coalescedBlocks.Count; bIdx++)
+            {
+                var block = coalescedBlocks[bIdx];
+                if (block.IsValid)
+                {
+                    finalSegments.Add(block.ConvertedCurve);
+                    tolsUsed.Add(block.Dev);
+                }
+                else if (bIdx == coalescedBlocks.Count - 1 && wrappedUnconvertedTail != null)
+                {
+                    finalSegments.Add(wrappedUnconvertedTail);
+                    wrappedUnconvertedTail = null;
+                }
+                else
+                {
+                    Curve fallback = ExtractUnconvertedFallback(
+                        ncIn, tNodes, block.StartIdx, block.EndIdx, sourcePolySegments, polySegNodeBounds);
+                    if (fallback != null)
+                        finalSegments.Add(fallback);
+                }
+            }
+
+            wrappedUnconvertedTail?.Dispose();
+            DisposeAtomicSegments(atomicSegs, finalSegments);
 
             double maxDev = tolsUsed.Count > 0 ? tolsUsed.Max() : 0.0;
             return (finalSegments.ToArray(), maxDev);
         }
 
-        private static bool IsHardKinkAtParameter(Curve crv, double t, double minKinkAngleDeg)
+        private static bool TryMapPolySegmentBoundaries(
+            NurbsCurve ncIn,
+            double[] tNodes,
+            Curve[] atomicSegs,
+            IList<Curve> sourcePolySegments,
+            out int[] segNodeBounds)
+        {
+            segNodeBounds = null;
+            int segCount = sourcePolySegments.Count;
+            if (segCount <= 1 || atomicSegs.Length < segCount)
+                return false;
+
+            double[] cumAtomLen = new double[atomicSegs.Length + 1];
+            for (int i = 0; i < atomicSegs.Length; i++)
+            {
+                if (atomicSegs[i] == null) return false;
+                cumAtomLen[i + 1] = cumAtomLen[i] + atomicSegs[i].GetLength();
+            }
+
+            double[] cumPolyLen = new double[segCount + 1];
+            for (int m = 0; m < segCount; m++)
+            {
+                if (sourcePolySegments[m] == null) return false;
+                cumPolyLen[m + 1] = cumPolyLen[m] + sourcePolySegments[m].GetLength();
+            }
+
+            var bounds = new int[segCount + 1];
+            bounds[0] = 0;
+            bounds[segCount] = atomicSegs.Length;
+
+            for (int m = 1; m < segCount; m++)
+            {
+                int minIdx = bounds[m - 1] + 1;
+                int maxIdx = atomicSegs.Length - (segCount - m);
+                if (minIdx > maxIdx) return false;
+
+                Point3d targetPt = sourcePolySegments[m].PointAtStart;
+                double targetLen = cumPolyLen[m];
+
+                int bestIdx = -1;
+                double bestCost = double.MaxValue;
+
+                for (int idx = minIdx; idx <= maxIdx; idx++)
+                {
+                    double ptDist = ncIn.PointAt(tNodes[idx]).DistanceTo(targetPt);
+                    double lenDiff = Math.Abs(cumAtomLen[idx] - targetLen);
+                    double cost = lenDiff + 16.0 * ptDist;
+                    if (cost < bestCost)
+                    {
+                        bestCost = cost;
+                        bestIdx = idx;
+                    }
+                }
+
+                if (bestIdx < 0) return false;
+                double matchPtDist = ncIn.PointAt(tNodes[bestIdx]).DistanceTo(targetPt);
+                if (matchPtDist > 1e-2) return false;
+
+                bounds[m] = bestIdx;
+            }
+
+            segNodeBounds = bounds;
+            return true;
+        }
+
+        private static Curve ExtractUnconvertedFallback(
+            NurbsCurve ncIn,
+            double[] tNodes,
+            int startIdx,
+            int endIdx,
+            IList<Curve> sourcePolySegments,
+            int[] polySegNodeBounds)
+        {
+            if (sourcePolySegments != null && polySegNodeBounds != null)
+            {
+                for (int m = 0; m < sourcePolySegments.Count; m++)
+                {
+                    int b0 = polySegNodeBounds[m];
+                    int b1 = polySegNodeBounds[m + 1];
+                    if (startIdx >= b0 && endIdx <= b1)
+                    {
+                        Curve origSeg = sourcePolySegments[m];
+                        if (startIdx == b0 && endIdx == b1)
+                            return origSeg.DuplicateCurve();
+
+                        Point3d pStart = ncIn.PointAt(tNodes[startIdx]);
+                        Point3d pEnd = ncIn.PointAt(tNodes[endIdx]);
+                        double tS = startIdx == b0 ? origSeg.Domain.Min : double.NaN;
+                        double tE = endIdx == b1 ? origSeg.Domain.Max : double.NaN;
+
+                        if (double.IsNaN(tS) && origSeg.ClosestPoint(pStart, out double cs)) tS = cs;
+                        if (double.IsNaN(tE) && origSeg.ClosestPoint(pEnd, out double ce)) tE = ce;
+
+                        if (!double.IsNaN(tS) && !double.IsNaN(tE) && tS < tE)
+                        {
+                            Curve trimmedOrig = origSeg.Trim(new Interval(tS, tE));
+                            if (trimmedOrig != null && trimmedOrig.IsValid &&
+                                trimmedOrig.PointAtStart.DistanceTo(pStart) <= 1e-4 &&
+                                trimmedOrig.PointAtEnd.DistanceTo(pEnd) <= 1e-4)
+                            {
+                                return trimmedOrig;
+                            }
+                            trimmedOrig?.Dispose();
+                        }
+                        break;
+                    }
+                }
+            }
+
+            return ncIn.Trim(new Interval(tNodes[startIdx], tNodes[endIdx]));
+        }
+
+        private static void DisposeConvertedIfOwned(Curve cand, NurbsCurve ncIn, Curve[] atomicSegs)
+        {
+            if (cand == null || ReferenceEquals(cand, ncIn)) return;
+            for (int i = 0; i < atomicSegs.Length; i++)
+            {
+                if (ReferenceEquals(cand, atomicSegs[i]))
+                    return;
+            }
+            cand.Dispose();
+        }
+
+        private static void DisposeAtomicSegments(Curve[] atomicSegs, List<Curve> keptSegments)
+        {
+            for (int i = 0; i < atomicSegs.Length; i++)
+            {
+                if (atomicSegs[i] != null && (keptSegments == null || !keptSegments.Contains(atomicSegs[i])))
+                    atomicSegs[i].Dispose();
+            }
+        }
+
+        internal static bool IsHardKinkAtParameter(Curve crv, double t, double minKinkAngleDeg)
         {
             if (crv == null) return true;
 
@@ -286,7 +484,7 @@ namespace CADacombs.Core.Curves
             return angDeg >= minKinkAngleDeg;
         }
 
-        private static bool IsHardKinkBetweenSegments(Curve prevSeg, Curve nextSeg, double minKinkAngleDeg)
+        internal static bool IsHardKinkBetweenSegments(Curve prevSeg, Curve nextSeg, double minKinkAngleDeg)
         {
             if (prevSeg == null || nextSeg == null) return true;
 
@@ -299,7 +497,7 @@ namespace CADacombs.Core.Curves
             return angDeg >= minKinkAngleDeg;
         }
 
-        private static bool IsWithinDeviationTolerance(Curve original, Curve converted, double dev, bool tolByRatio, double tolRatio, double devTol)
+        internal static bool IsWithinDeviationTolerance(Curve original, Curve converted, double dev, bool tolByRatio, double tolRatio, double devTol)
         {
             if (tolByRatio)
             {

@@ -245,15 +245,17 @@ namespace CADacombs.Core.Curves
                         if (batch.Count > 1)
                         {
                             tempPc = new PolyCurve();
-                            foreach (var c in batch) tempPc.Append(c);
+                            foreach (var c in batch) AppendSegmentSafe(tempPc, c);
                             crvToEval = (Curve)tempPc.ToNurbsCurve() ?? tempPc;
                         }
 
                         var nc = crvToEval.ToNurbsCurve();
                         if (nc != null)
                         {
+                            IList<Curve> srcSegs = batch.Count > 1 ? batch : null;
                             var result = SpanConversionUtils.ConvertBetweenKnots(
-                                nc, evaluator, tolByRatio, tolRatio, devTol, minLen, bulgeTol, onlySplitAtFullyMultipleKnots, minKinkAngleDeg);
+                                nc, evaluator, tolByRatio, tolRatio, devTol, minLen, bulgeTol,
+                                onlySplitAtFullyMultipleKnots, minKinkAngleDeg, srcSegs);
                             nc.Dispose();
 
                             if (result.HasValue)
@@ -292,7 +294,8 @@ namespace CADacombs.Core.Curves
                         Curve seg = rawSeg?.DuplicateCurve();
                         if (seg == null) continue;
 
-                        if (skipCheck(seg))
+                        if (skipCheck(seg) ||
+                            !ProbeHasConvertibleAtomicSpan(seg, evaluator, tolByRatio, tolRatio, devTol, onlySplitAtFullyMultipleKnots, minKinkAngleDeg))
                         {
                             FlushBatch();
                             AppendSegmentSafe(newPc, seg);
@@ -538,7 +541,8 @@ namespace CADacombs.Core.Curves
                                 CurveMatchMath.GetMaximumDeviation(inputCurve, standaloneLineRaw) <= distTol)
                             {
                                 Curve lineSmoothed = RunSmoothCandidate(standaloneLineRaw, allowedBez, allowedUni);
-                                if (MeetsContinuityBaseline(lineSmoothed, pureSmoothed, pureTiers, docAbsTol))
+                                if (CurveMatchMath.GetMaximumDeviation(inputCurve, lineSmoothed) <= distTol &&
+                                    MeetsContinuityBaseline(lineSmoothed, pureSmoothed, pureTiers, docAbsTol))
                                 {
                                     currentCurve.Dispose();
                                     currentCurve = lineSmoothed;
@@ -556,6 +560,99 @@ namespace CADacombs.Core.Curves
                             else
                             {
                                 standaloneLineRaw?.Dispose();
+                            }
+                        }
+
+                        // Per-contiguous-run fallback on PolyCurves so one continuity-sensitive linear span does not block
+                        // independent linear runs (e.g. collinear pairs elsewhere on the PolyCurve) from converting & merging
+                        if (!adoptedLines && preAnalyticSeed is PolyCurve lineSeedPc && lineSeedPc.SegmentCount >= 2)
+                        {
+                            var runs = CollectConvertiblePolyCurveRuns(
+                                lineSeedPc, lineEval, cv => cv is LineCurve || cv is PolylineCurve,
+                                ConvertToLineOptions.TolByRatio, ConvertToLineOptions.TolRatio, lineTol,
+                                false, 0, docAbsTol, minKinkAngleDeg);
+
+                            if (runs.Count >= 2)
+                            {
+                                PolyCurve workingLineSeed = (PolyCurve)lineSeedPc.DuplicateCurve();
+                                Curve bestSmoothed = pureSmoothed.DuplicateCurve();
+                                ContinuityTiers bestTiers = pureTiers;
+                                int indexShift = 0;
+
+                                try
+                                {
+                                    foreach (var run in runs)
+                                    {
+                                        int adjStart = run.StartIdx + indexShift;
+                                        int adjCount = run.Count;
+                                        if (adjStart < 0 || adjStart + adjCount > workingLineSeed.SegmentCount)
+                                            continue;
+
+                                        PolyCurve subPc = ExtractPolyCurveSubRange(workingLineSeed, adjStart, adjCount);
+                                        if (subPc == null) continue;
+
+                                        Curve convSub = ProcessSpans(
+                                            subPc, lineEval, cv => cv is LineCurve || cv is PolylineCurve,
+                                            ConvertToLineOptions.TolByRatio, ConvertToLineOptions.TolRatio, lineTol, minSegLen, 0.0, false, 0).Curve;
+
+                                        if (convSub == null || ReferenceEquals(convSub, subPc))
+                                        {
+                                            subPc.Dispose();
+                                            continue;
+                                        }
+
+                                        Curve standaloneConvSub = convSub.DuplicateCurve();
+                                        convSub.Dispose();
+                                        subPc.Dispose();
+
+                                        PolyCurve trialSeed = ReplacePolyCurveSubRange(
+                                            workingLineSeed, adjStart, adjCount, standaloneConvSub, docAbsTol, out int insertedCount);
+                                        standaloneConvSub?.Dispose();
+
+                                        if (trialSeed == null) continue;
+
+                                        if (CurveMatchMath.GetMaximumDeviation(inputCurve, trialSeed) <= distTol)
+                                        {
+                                            Curve trialSmoothed = RunSmoothCandidate(trialSeed, allowedBez, allowedUni);
+                                            if (CurveMatchMath.GetMaximumDeviation(inputCurve, trialSmoothed) <= distTol &&
+                                                MeetsContinuityBaseline(trialSmoothed, bestSmoothed, bestTiers, docAbsTol))
+                                            {
+                                                workingLineSeed.Dispose();
+                                                workingLineSeed = trialSeed;
+                                                bestSmoothed.Dispose();
+                                                bestSmoothed = trialSmoothed;
+                                                bestTiers = EvaluateContinuityTiers(bestSmoothed, docAbsTol);
+                                                indexShift += (insertedCount - adjCount);
+                                                adoptedLines = true;
+                                            }
+                                            else
+                                            {
+                                                trialSmoothed.Dispose();
+                                                trialSeed.Dispose();
+                                            }
+                                        }
+                                        else
+                                        {
+                                            trialSeed.Dispose();
+                                        }
+                                    }
+
+                                    if (adoptedLines)
+                                    {
+                                        currentCurve.Dispose();
+                                        currentCurve = bestSmoothed;
+                                        bestSmoothed = null;
+                                        analyticSeed.Dispose();
+                                        analyticSeed = workingLineSeed;
+                                        workingLineSeed = null;
+                                        anyGeometricChange = true;
+                                    }
+                                }
+                                finally
+                                {
+                                    workingLineSeed?.Dispose();
+                                    bestSmoothed?.Dispose();
+                                }
                             }
                         }
                     }
@@ -1097,32 +1194,349 @@ namespace CADacombs.Core.Curves
             }
         }
 
-        private static int[] GetPolyCurveJointLevels(PolyCurve pc, double docAbsTol)
+        private static bool ProbeHasConvertibleAtomicSpan(
+            Curve seg,
+            SpanConversionUtils.CurveEvaluator evaluator,
+            bool tolByRatio,
+            double tolRatio,
+            double devTol,
+            bool onlySplitAtFullyMultipleKnots,
+            double minKinkAngleDeg)
         {
-            int count = pc.SegmentCount;
-            int jointCount = pc.IsClosed ? count : Math.Max(0, count - 1);
-            var levels = new int[jointCount];
-            if (jointCount == 0) return levels;
+            if (seg == null) return false;
+
+            bool enforceMinKink = minKinkAngleDeg >= 0.0;
+            NurbsCurve nc = seg as NurbsCurve ?? seg.ToNurbsCurve();
+            if (nc == null) return false;
+            bool ownsNc = !ReferenceEquals(nc, seg);
+
+            try
+            {
+                if (nc.SpanCount <= 1)
+                {
+                    var singleEval = evaluator(seg);
+                    bool ok = singleEval.Converted != null &&
+                              SpanConversionUtils.IsWithinDeviationTolerance(seg, singleEval.Converted, singleEval.Deviation, tolByRatio, tolRatio, devTol);
+                    if (singleEval.Converted != null && !ReferenceEquals(singleEval.Converted, seg))
+                        singleEval.Converted.Dispose();
+                    return ok;
+                }
+
+                List<double> tNodes = new List<double> { nc.Domain.Min };
+                for (int k = nc.Degree; k < nc.Knots.Count - nc.Degree; k++)
+                {
+                    double t = nc.Knots[k];
+                    if (tNodes.Contains(t)) continue;
+
+                    if (onlySplitAtFullyMultipleKnots && nc.Knots.KnotMultiplicity(k) < nc.Degree)
+                    {
+                        if (!enforceMinKink || !SpanConversionUtils.IsHardKinkAtParameter(nc, t, minKinkAngleDeg))
+                            continue;
+                    }
+                    tNodes.Add(t);
+                }
+                if (!tNodes.Contains(nc.Domain.Max))
+                    tNodes.Add(nc.Domain.Max);
+
+                if (tNodes.Count <= 2)
+                {
+                    var wholeEval = evaluator(seg);
+                    bool ok = wholeEval.Converted != null &&
+                              SpanConversionUtils.IsWithinDeviationTolerance(seg, wholeEval.Converted, wholeEval.Deviation, tolByRatio, tolRatio, devTol);
+                    if (wholeEval.Converted != null && !ReferenceEquals(wholeEval.Converted, seg))
+                        wholeEval.Converted.Dispose();
+                    return ok;
+                }
+
+                for (int i = 0; i < tNodes.Count - 1; i++)
+                {
+                    Curve sub = nc.Trim(new Interval(tNodes[i], tNodes[i + 1]));
+                    if (sub == null) continue;
+
+                    var subEval = evaluator(sub);
+                    bool subOk = subEval.Converted != null &&
+                                 SpanConversionUtils.IsWithinDeviationTolerance(sub, subEval.Converted, subEval.Deviation, tolByRatio, tolRatio, devTol);
+                    if (subEval.Converted != null && !ReferenceEquals(subEval.Converted, sub) && !ReferenceEquals(subEval.Converted, nc))
+                        subEval.Converted.Dispose();
+                    sub.Dispose();
+
+                    if (subOk) return true;
+                }
+
+                return false;
+            }
+            finally
+            {
+                if (ownsNc) nc.Dispose();
+            }
+        }
+
+        private static List<(int StartIdx, int Count)> CollectConvertiblePolyCurveRuns(
+            PolyCurve pc,
+            SpanConversionUtils.CurveEvaluator evaluator,
+            Func<Curve, bool> skipCheck,
+            bool tolByRatio,
+            double tolRatio,
+            double devTol,
+            bool onlySplitAtFullyMultipleKnots,
+            int batchSplitGuardMode,
+            double docAbsTol,
+            double minKinkAngleDeg)
+        {
+            var runs = new List<(int StartIdx, int Count)>();
+            if (pc == null) return runs;
+
+            int runStart = -1;
+            Curve prevSeg = null;
+
+            try
+            {
+                for (int i = 0; i < pc.SegmentCount; i++)
+                {
+                    Curve seg = pc.SegmentCurve(i)?.DuplicateCurve();
+                    if (seg == null) continue;
+
+                    bool canUse = !skipCheck(seg) &&
+                                  ProbeHasConvertibleAtomicSpan(seg, evaluator, tolByRatio, tolRatio, devTol, onlySplitAtFullyMultipleKnots, minKinkAngleDeg);
+
+                    if (!canUse)
+                    {
+                        if (runStart >= 0)
+                        {
+                            runs.Add((runStart, i - runStart));
+                            runStart = -1;
+                        }
+                        prevSeg?.Dispose();
+                        prevSeg = null;
+                        seg.Dispose();
+                    }
+                    else
+                    {
+                        if (runStart >= 0 && prevSeg != null &&
+                            ShouldBreakPolyCurveBatch(prevSeg, seg, batchSplitGuardMode, docAbsTol, minKinkAngleDeg))
+                        {
+                            runs.Add((runStart, i - runStart));
+                            runStart = i;
+                        }
+                        else if (runStart < 0)
+                        {
+                            runStart = i;
+                        }
+
+                        prevSeg?.Dispose();
+                        prevSeg = seg;
+                    }
+                }
+
+                if (runStart >= 0)
+                    runs.Add((runStart, pc.SegmentCount - runStart));
+            }
+            finally
+            {
+                prevSeg?.Dispose();
+            }
+
+            return runs;
+        }
+
+        private static PolyCurve ExtractPolyCurveSubRange(PolyCurve sourcePc, int startIdx, int count)
+        {
+            if (sourcePc == null || count <= 0 || startIdx < 0 || startIdx + count > sourcePc.SegmentCount)
+                return null;
+
+            var subPc = new PolyCurve();
+            for (int i = 0; i < count; i++)
+            {
+                Curve s = sourcePc.SegmentCurve(startIdx + i)?.DuplicateCurve();
+                if (s == null || !AppendSegmentSafe(subPc, s))
+                {
+                    s?.Dispose();
+                    subPc.Dispose();
+                    return null;
+                }
+                s.Dispose();
+            }
+            return subPc.IsValid ? subPc : null;
+        }
+
+        private static PolyCurve ReplacePolyCurveSubRange(
+            PolyCurve sourcePc, int startIdx, int removeCount, Curve replacement, double docAbsTol, out int insertedCount)
+        {
+            insertedCount = 0;
+            if (sourcePc == null || replacement == null || !replacement.IsValid)
+                return null;
+
+            var newPc = new PolyCurve();
+            int total = sourcePc.SegmentCount;
+
+            for (int i = 0; i < startIdx; i++)
+            {
+                Curve s = sourcePc.SegmentCurve(i)?.DuplicateCurve();
+                if (s == null || !AppendSegmentSafe(newPc, s))
+                {
+                    s?.Dispose();
+                    newPc.Dispose();
+                    return null;
+                }
+                s.Dispose();
+            }
+
+            if (replacement is PolyCurve repPc)
+            {
+                for (int k = 0; k < repPc.SegmentCount; k++)
+                {
+                    Curve rs = repPc.SegmentCurve(k)?.DuplicateCurve();
+                    if (rs == null || !AppendSegmentSafe(newPc, rs))
+                    {
+                        rs?.Dispose();
+                        newPc.Dispose();
+                        return null;
+                    }
+                    rs.Dispose();
+                    insertedCount++;
+                }
+            }
+            else
+            {
+                if (!AppendSegmentSafe(newPc, replacement))
+                {
+                    newPc.Dispose();
+                    return null;
+                }
+                insertedCount = 1;
+            }
+
+            for (int i = startIdx + removeCount; i < total; i++)
+            {
+                Curve s = sourcePc.SegmentCurve(i)?.DuplicateCurve();
+                if (s == null || !AppendSegmentSafe(newPc, s))
+                {
+                    s?.Dispose();
+                    newPc.Dispose();
+                    return null;
+                }
+                s.Dispose();
+            }
+
+            newPc.RemoveNesting();
+            if (sourcePc.IsClosed && !newPc.IsClosed)
+                newPc.MakeClosed(Math.Max(docAbsTol * 2.1, 1e-5));
+
+            if (!newPc.IsValid)
+            {
+                newPc.Dispose();
+                return null;
+            }
+            return newPc;
+        }
+
+        private static List<(Point3d Pt, int Level)> CollectJointLocationsAndLevels(Curve crv, double docAbsTol)
+        {
+            var list = new List<(Point3d Pt, int Level)>();
+            if (crv == null) return list;
 
             double posTol = Math.Max(0.1 * docAbsTol, 1e-6);
             double angTol = MatchCrvOptions.DefaultAngleTolDeg;
             double curvTol = MatchCrvOptions.DefaultCurvatureMagTolPct;
 
-            for (int i = 1; i < count; i++)
+            void AddJoin(Curve cB, double tB, Curve cA, double tA)
             {
-                Curve sB = pc.SegmentCurve(i - 1);
-                Curve sA = pc.SegmentCurve(i);
-                levels[i - 1] = ClassifyCappedJointLevel(sB, sB.Domain.T1, sA, sA.Domain.T0, posTol, angTol, curvTol);
+                int lvl = ClassifyCappedJointLevel(cB, tB, cA, tA, posTol, angTol, curvTol);
+                Point3d pt = 0.5 * (cB.PointAt(tB) + cA.PointAt(tA));
+                list.Add((pt, lvl));
             }
 
-            if (pc.IsClosed && count >= 1)
+            if (crv is PolylineCurve plc)
             {
-                Curve sLast = pc.SegmentCurve(count - 1);
-                Curve sFirst = pc.SegmentCurve(0);
-                levels[jointCount - 1] = ClassifyCappedJointLevel(sLast, sLast.Domain.T1, sFirst, sFirst.Domain.T0, posTol, angTol, curvTol);
+                for (int k = 1; k < plc.PointCount - 1; k++)
+                    list.Add((plc.Point(k), 0));
+
+                if (plc.IsClosed && plc.PointCount >= 3)
+                {
+                    using (var lLast = new LineCurve(plc.Point(plc.PointCount - 2), plc.Point(plc.PointCount - 1)))
+                    using (var lFirst = new LineCurve(plc.Point(0), plc.Point(1)))
+                    {
+                        AddJoin(lLast, lLast.Domain.T1, lFirst, lFirst.Domain.T0);
+                    }
+                }
+                return list;
             }
 
-            return levels;
+            if (crv is PolyCurve pc)
+            {
+                int count = pc.SegmentCount;
+                for (int i = 1; i < count; i++)
+                {
+                    Curve sB = pc.SegmentCurve(i - 1);
+                    Curve sA = pc.SegmentCurve(i);
+                    AddJoin(sB, sB.Domain.T1, sA, sA.Domain.T0);
+                }
+
+                if (pc.IsClosed && count >= 2)
+                {
+                    Curve sLast = pc.SegmentCurve(count - 1);
+                    Curve sFirst = pc.SegmentCurve(0);
+                    AddJoin(sLast, sLast.Domain.T1, sFirst, sFirst.Domain.T0);
+                }
+                else if (pc.IsClosed && count == 1)
+                {
+                    Curve sOnly = pc.SegmentCurve(0);
+                    AddJoin(sOnly, sOnly.Domain.T1, sOnly, sOnly.Domain.T0);
+                }
+
+                for (int i = 0; i < count; i++)
+                {
+                    Curve seg = pc.SegmentCurve(i);
+                    if (seg is PolylineCurve subPlc)
+                    {
+                        for (int k = 1; k < subPlc.PointCount - 1; k++)
+                            list.Add((subPlc.Point(k), 0));
+                    }
+                    else if (seg != null && !(seg is LineCurve) && !(seg is ArcCurve))
+                    {
+                        NurbsCurve nc = seg as NurbsCurve ?? seg.ToNurbsCurve();
+                        bool ownsNc = nc != null && !ReferenceEquals(nc, seg);
+                        try
+                        {
+                            double[] spans = nc?.SpanVector();
+                            if (spans != null && spans.Length > 2)
+                            {
+                                for (int k = 1; k < spans.Length - 1; k++)
+                                    AddJoin(nc, spans[k], nc, spans[k]);
+                            }
+                        }
+                        finally
+                        {
+                            if (ownsNc) nc.Dispose();
+                        }
+                    }
+                }
+                return list;
+            }
+
+            if (!(crv is LineCurve) && !(crv is ArcCurve))
+            {
+                NurbsCurve nc = crv as NurbsCurve ?? crv.ToNurbsCurve();
+                bool ownsNc = nc != null && !ReferenceEquals(nc, crv);
+                try
+                {
+                    double[] spans = nc?.SpanVector();
+                    if (spans != null && spans.Length > 2)
+                    {
+                        for (int k = 1; k < spans.Length - 1; k++)
+                            AddJoin(nc, spans[k], nc, spans[k]);
+                    }
+                }
+                finally
+                {
+                    if (ownsNc) nc.Dispose();
+                }
+            }
+
+            if (crv.IsClosed)
+                AddJoin(crv, crv.Domain.Max, crv, crv.Domain.Min);
+
+            return list;
         }
 
         private static bool MeetsContinuityBaseline(Curve candidate, Curve baselineRef, ContinuityTiers baselineTiers, double docAbsTol)
@@ -1134,18 +1548,32 @@ namespace CADacombs.Core.Curves
             if (candTiers.BelowG1 > baselineTiers.BelowG1) return false;
             if (candTiers.BelowG2 > baselineTiers.BelowG2) return false;
 
-            // When topology matches 1-to-1 on a PolyCurve, also verify no individual joint dropped in level
-            if (candidate is PolyCurve pcCand && baselineRef is PolyCurve pcBase &&
-                pcCand.SegmentCount == pcBase.SegmentCount && pcCand.IsClosed == pcBase.IsClosed)
+            if (baselineRef != null)
             {
-                int[] candLvls = GetPolyCurveJointLevels(pcCand, docAbsTol);
-                int[] baseLvls = GetPolyCurveJointLevels(pcBase, docAbsTol);
-                if (candLvls.Length == baseLvls.Length)
+                var candJoints = CollectJointLocationsAndLevels(candidate, docAbsTol);
+                var baseJoints = CollectJointLocationsAndLevels(baselineRef, docAbsTol);
+                double matchTol = Math.Max(10.0 * docAbsTol, 1e-3);
+
+                for (int i = 0; i < candJoints.Count; i++)
                 {
-                    for (int j = 0; j < candLvls.Length; j++)
+                    var cj = candJoints[i];
+                    if (cj.Level >= 2) continue;
+
+                    bool foundNearbyBase = false;
+                    int minNearbyBaseLvl = int.MaxValue;
+                    for (int j = 0; j < baseJoints.Count; j++)
                     {
-                        if (candLvls[j] < baseLvls[j]) return false;
+                        if (cj.Pt.DistanceTo(baseJoints[j].Pt) <= matchTol)
+                        {
+                            foundNearbyBase = true;
+                            if (baseJoints[j].Level < minNearbyBaseLvl)
+                                minNearbyBaseLvl = baseJoints[j].Level;
+                        }
                     }
+
+                    // Reject if every baseline joint at this spatial location had strictly higher continuity
+                    if (foundNearbyBase && cj.Level < minNearbyBaseLvl)
+                        return false;
                 }
             }
 
