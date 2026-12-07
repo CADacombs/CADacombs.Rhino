@@ -781,7 +781,7 @@ namespace CADacombs.Commands.Modeling
             }
 
             int prec = RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision;
-            string maxDevStr = FormatUtils.FormatDistance(maxDev, prec);
+            string maxDevStr = FormatUtils.FormatForReport(maxDev, prec);
 
             string msg = $"{totalIterations} iterations, {sw.Elapsed.TotalSeconds:F3}s, Max. Greville point deviation from target(s): {maxDevStr}";
             if (maxDev > fTolerance)

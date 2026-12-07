@@ -100,7 +100,7 @@ namespace CADacombs.Commands.Modeling
                     if (results[i].MaxErrorLine.IsValid && results[i].MaxDeviation > ConformSrfOptions.Tolerance)
                     {
                         int prec = RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision;
-                        string label = $"Max: {FormatUtils.FormatDistance(results[i].MaxDeviation, prec)}";
+                        string label = $"Max: {FormatUtils.FormatForReport(results[i].MaxDeviation, prec)}";
                         var dot = new TextDot(label, results[i].MaxErrorLine.PointAt(0.5));
                         doc.Objects.AddTextDot(dot, attrRed);
                     }

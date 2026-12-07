@@ -68,8 +68,8 @@ namespace CADacombs.Core.Curves
 
                 // 1. Fast path: In-place knot regularization when degree is already allowed and interior knots are simple
                 bool degreeAllowedForInPlace = activeDegrees == null || (!ncIn.IsRational && activeDegrees.Contains(ncIn.Degree));
-                bool hasSimpleKnots = ncIn.IsPeriodic || (ncIn.Points.Count == ncIn.SpanCount + ncIn.Degree);
-                bool enoughCvsForCurv = !preserveEndCurvatures || ncIn.IsPeriodic || ncIn.Points.Count >= 6;
+                bool hasSimpleKnots = activeDegrees == null || ncIn.IsPeriodic || (ncIn.Points.Count == ncIn.SpanCount + ncIn.Degree);
+                bool enoughCvsForCurv = activeDegrees == null || !preserveEndCurvatures || ncIn.IsPeriodic || ncIn.Points.Count >= 6;
 
                 if (degreeAllowedForInPlace && hasSimpleKnots && enoughCvsForCurv)
                 {

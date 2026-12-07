@@ -119,10 +119,10 @@ namespace CADacombs.Commands.Modeling.Curves
             _rblModifyMode.SelectedIndex = MatchCrvOptions.ModifyMode;
             _rblModifyMode.SelectedIndexChanged += OnOptionChanged;
 
-            _initDevTolText = FormatUtils.FormatTolerance(MatchCrvOptions.DevTol, prec);
-            _initPosTolText = FormatUtils.FormatTolerance(MatchCrvOptions.PosTol, prec);
-            _initAngleTolText = FormatUtils.FormatTolerance(MatchCrvOptions.AngleTolDeg, prec);
-            _initCurvTolText = FormatUtils.FormatTolerance(MatchCrvOptions.CurvatureMagTolPct, prec);
+            _initDevTolText = FormatUtils.FormatForInput(MatchCrvOptions.DevTol, prec);
+            _initPosTolText = FormatUtils.FormatForInput(MatchCrvOptions.PosTol, prec);
+            _initAngleTolText = FormatUtils.FormatForInput(MatchCrvOptions.AngleTolDeg, prec);
+            _initCurvTolText = FormatUtils.FormatForInput(MatchCrvOptions.CurvatureMagTolPct, prec);
 
             _chkLimitDev = new CheckBox { Text = "Deviation limit", Checked = MatchCrvOptions.LimitCrvDev };
             _chkLimitDev.CheckedChanged += OnOptionChanged;
@@ -309,7 +309,7 @@ namespace CADacombs.Commands.Modeling.Curves
                     if (val <= 0.0)
                     {
                         backingVal = defaultVal;
-                        initText = FormatUtils.FormatTolerance(defaultVal, prec);
+                        initText = FormatUtils.FormatForInput(defaultVal, prec);
                         tb.Text = initText;
                         tb.CaretIndex = 0;
                     }
@@ -372,10 +372,10 @@ namespace CADacombs.Commands.Modeling.Curves
             double maxDev = CurveMatchMath.GetMaximumDeviation(originalCrv, modifiedCrv);
             double avgDev = CurveMatchMath.GetEndSegmentAverageDeviation(originalCrv, modifiedCrv, workIsT1);
 
-            string sRadPre = radPre.HasValue ? FormatUtils.FormatDistance(radPre.Value, prec) : "(None)";
-            string sRadPost = radPost.HasValue ? FormatUtils.FormatDistance(radPost.Value, prec) : "(None)";
+            string sRadPre = radPre.HasValue ? FormatUtils.FormatForReport(radPre.Value, prec) : "(None)";
+            string sRadPost = radPost.HasValue ? FormatUtils.FormatForReport(radPost.Value, prec) : "(None)";
 
-            RhinoApp.WriteLine($"Min Radius: {sRadPre} -> {sRadPost}  |  Max Dev: {FormatUtils.FormatDistance(maxDev, prec)}  |  Avg Dev: {FormatUtils.FormatDistance(avgDev, prec)}");
+            RhinoApp.WriteLine($"Min Radius: {sRadPre} -> {sRadPost}  |  Max Dev: {FormatUtils.FormatForReport(maxDev, prec)}  |  Avg Dev: {FormatUtils.FormatForReport(avgDev, prec)}");
         }
 
         private void UpdatePreview(bool printReport = false)

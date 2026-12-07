@@ -233,7 +233,7 @@ namespace CADacombs.Commands.Analysis.Curves
                         if (_fMaxRadToReport > 0.0) s += (_fMinRadToReport > 0.0 ? "," : "") + $" below {_fMaxRadToReport}";
                         s += ".";
                     }
-                    s += $" Minimum is {FormatUtils.FormatDistance(radiiPassPerCrv[0].Min(), doc.ModelDistanceDisplayPrecision)}.";
+                    s += $" Minimum is {FormatUtils.FormatForReport(radiiPassPerCrv[0].Min(), doc.ModelDistanceDisplayPrecision)}.";
                     if (fails.Count > 0) s += "\n" + fails[0];
                     RhinoApp.WriteLine(s);
                 }

@@ -106,7 +106,7 @@ namespace CADacombs.Commands.Modeling.Curves
             if (processedCount > 0)
             {
                 int prec = doc.ModelDistanceDisplayPrecision;
-                RhinoApp.WriteLine($"Optimized {processedCount} curve(s). Removed {totalKnotsRemoved} total knots. Max deviation: {FormatUtils.FormatDistance(overallMaxDev, prec)}.");
+                RhinoApp.WriteLine($"Optimized {processedCount} curve(s). Removed {totalKnotsRemoved} total knots. Max deviation: {FormatUtils.FormatForReport(overallMaxDev, prec)}.");
                 
                 if (!_deleteInput && newObjectIds.Count > 0)
                 {

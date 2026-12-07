@@ -21,12 +21,10 @@ namespace CADacombs.Commands.Modeling.Curves
         public override string EnglishName => "ccSmoothPolycrvJoints";
 
         private readonly string[] _continuityOptions = { "G1", "G2WithG1Fallback", "G2Only" };
+        private readonly string[] _preserveOpenNames = { "None", "Position", "Tangency", "Curvature" };
         private readonly string[] _lineModeNames = { "Lock", "KeepAsLine", "ConvertToNURBS" };
         private readonly string[] _arcModeNames = { "Lock", "KeepAsArc", "ConvertToNURBS" };
         private readonly string[] _nurbsModeNames = { "Lock", "ExtendTrim", "Deform" };
-        private readonly string[] _incrNames = { "Deg", "SpanCt", "None" };
-        private readonly string[] _preserveOpenNames = { "None", "Position", "Tangency", "Curvature" };
-        private readonly string[] _maxIntNames = { "G2", "G3" };
 
         protected override Result RunCommand(RhinoDoc doc, RunMode mode)
         {
@@ -47,6 +45,7 @@ namespace CADacombs.Commands.Modeling.Curves
             go.GeometryFilter = ObjectType.Curve;
             go.SubObjectSelect = false;
             go.GroupSelect = true;
+            go.EnablePreSelect(true, true);
 
             go.SetCustomGeometryFilter((RhinoObject rhObj, GeometryBase geom, ComponentIndex compIdx) =>
             {
@@ -58,22 +57,157 @@ namespace CADacombs.Commands.Modeling.Curves
             if (go.CommandResult() != Result.Success)
                 return go.CommandResult();
 
-            ObjRef[] objRefs = go.Objects();
-            var inputCurves = new List<PolyCurve>();
-            var validRefs = new List<ObjRef>();
+            CollectValidPolyCurves(go.Objects(), out List<ObjRef> validRefs, out List<PolyCurve> inputCurves);
+            if (inputCurves.Count == 0)
+                return Result.Cancel;
 
-            foreach (var objRef in objRefs)
+            return ShowDialogAndCommit(doc, validRefs, inputCurves);
+        }
+
+        private Result RunScripted(RhinoDoc doc)
+        {
+            var validRefs = new List<ObjRef>();
+            var inputCurves = new List<PolyCurve>();
+
+            var go = new GetObject();
+            go.SetCommandPrompt("Select polycurves to smooth joints");
+            go.GeometryFilter = ObjectType.Curve;
+            go.SubObjectSelect = false;
+            go.GroupSelect = true;
+            go.EnablePreSelect(true, true);
+            go.AcceptNumber(true, true);
+
+            go.SetCustomGeometryFilter((RhinoObject rhObj, GeometryBase geom, ComponentIndex compIdx) =>
             {
-                if (objRef.Curve() is PolyCurve pc)
+                if (rhObj.ObjectType == ObjectType.InstanceReference) return false;
+                return geom is PolyCurve;
+            });
+
+            while (true)
+            {
+                go.ClearCommandOptions();
+
+                int idxContinuity = go.AddOptionList("Continuity", _continuityOptions, SmoothCrvJointsOptions.ContinuityMode);
+                int idxOpenEnds = go.AddOptionList("OpenEnds", _preserveOpenNames, SmoothCrvJointsOptions.PreserveOpenEnds);
+
+                var optMinKink = new OptionDouble(SmoothCrvJointsOptions.MinKinkAngle);
+                go.AddOptionDouble("MinKink", ref optMinKink);
+
+                int idxLineMode = go.AddOptionList("Lines", _lineModeNames, SmoothCrvJointsOptions.LineMode);
+                int idxArcMode = go.AddOptionList("Arcs", _arcModeNames, SmoothCrvJointsOptions.ArcMode);
+                int idxNurbsMode = go.AddOptionList("NURBS", _nurbsModeNames, SmoothCrvJointsOptions.NurbsMode);
+
+                var optLimitDev = new OptionToggle(SmoothCrvJointsOptions.LimitCrvDev, "No", "Yes");
+                var optDevTol = new OptionDouble(SmoothCrvJointsOptions.DevTol);
+                go.AddOptionToggle("LimitDev", ref optLimitDev);
+                if (SmoothCrvJointsOptions.LimitCrvDev)
                 {
-                    inputCurves.Add(pc);
-                    validRefs.Add(objRef);
+                    go.AddOptionDouble("MaxDistDev", ref optDevTol);
                 }
+
+                var optDeleteInput = new OptionToggle(SmoothCrvJointsOptions.DeleteInput, "No", "Yes");
+                var optDebug = new OptionToggle(SmoothCrvJointsOptions.Debug, "No", "Yes");
+                go.AddOptionToggle("DeleteInput", ref optDeleteInput);
+                go.AddOptionToggle("Debug", ref optDebug);
+
+                int idxDialog = go.AddOption("Dialog");
+
+                GetResult res = go.GetMultiple(1, 0);
+
+                if (res == GetResult.Number)
+                {
+                    double num = go.Number();
+                    SmoothCrvJointsOptions.LimitCrvDev = true;
+                    SmoothCrvJointsOptions.DevTol = num > 0.0 ? num : SmoothCrvJointsOptions.GetDefaultDevTol();
+                    SmoothCrvJointsOptions.Save(this.Settings);
+                    continue;
+                }
+                else if (res == GetResult.Option)
+                {
+                    var opt = go.Option();
+                    if (opt.Index == idxDialog)
+                    {
+                        SmoothCrvJointsOptions.Save(this.Settings);
+                        return RunInteractive(doc);
+                    }
+
+                    if (opt.Index == idxContinuity) SmoothCrvJointsOptions.ContinuityMode = opt.CurrentListOptionIndex;
+                    else if (opt.Index == idxOpenEnds) SmoothCrvJointsOptions.PreserveOpenEnds = opt.CurrentListOptionIndex;
+                    else if (opt.Index == idxLineMode) SmoothCrvJointsOptions.LineMode = opt.CurrentListOptionIndex;
+                    else if (opt.Index == idxArcMode) SmoothCrvJointsOptions.ArcMode = opt.CurrentListOptionIndex;
+                    else if (opt.Index == idxNurbsMode) SmoothCrvJointsOptions.NurbsMode = opt.CurrentListOptionIndex;
+
+                    ApplyCliOptionValues(optMinKink, optLimitDev, optDevTol, optDeleteInput, optDebug);
+                    SmoothCrvJointsOptions.Save(this.Settings);
+                    continue;
+                }
+                else if (res == GetResult.Object)
+                {
+                    CollectValidPolyCurves(go.Objects(), out validRefs, out inputCurves);
+                    break;
+                }
+
+                return Result.Cancel;
             }
 
             if (inputCurves.Count == 0)
                 return Result.Cancel;
 
+            doc.Objects.UnselectAll();
+
+            int processedCount = 0;
+
+            for (int i = 0; i < validRefs.Count; i++)
+            {
+                PolyCurve originalPc = inputCurves[i];
+
+                if (SmoothCrvJointsOptions.Debug)
+                {
+                    RhinoApp.WriteLine($"--- Processing PolyCurve ({originalPc.SegmentCount} Segments) ---");
+                }
+
+                Curve newCurve = PolyCurveSmoothingSolver.Solve(
+                    originalPc,
+                    continuityMode: SmoothCrvJointsOptions.ContinuityMode,
+                    minKinkAngle: SmoothCrvJointsOptions.MinKinkAngle,
+                    skipAngleTolDeg: SmoothCrvJointsOptions.SkipAngleTolDeg,
+                    skipCurvTolPct: SmoothCrvJointsOptions.SkipCurvTolPct,
+                    devTol: SmoothCrvJointsOptions.DevTol,
+                    skipIfAlreadyAtContinuity: SmoothCrvJointsOptions.SkipIfAlreadyAtContinuity,
+                    limitCrvDev: SmoothCrvJointsOptions.LimitCrvDev,
+                    lineMode: SmoothCrvJointsOptions.LineMode,
+                    arcMode: SmoothCrvJointsOptions.ArcMode,
+                    nurbsMode: SmoothCrvJointsOptions.NurbsMode,
+                    incrAsNeeded: SmoothCrvJointsOptions.IncrAsNeeded,
+                    preventExtraInflections: SmoothCrvJointsOptions.PreventExtraInflections,
+                    preserveInternalContinuity: SmoothCrvJointsOptions.PreserveInternalContinuity,
+                    maxInternalContinuity: SmoothCrvJointsOptions.MaxInternalContinuity,
+                    preserveOpenEnds: SmoothCrvJointsOptions.PreserveOpenEnds,
+                    posTol: SmoothCrvJointsOptions.PosTol,
+                    globalRefCurve: null,
+                    globalDevTol: double.MaxValue,
+                    debug: SmoothCrvJointsOptions.Debug
+                );
+
+                if (newCurve != null && !ReferenceEquals(newCurve, originalPc))
+                {
+                    ProcessResults(doc, validRefs[i], originalPc, newCurve);
+                    newCurve.Dispose();
+                    processedCount++;
+                }
+                else
+                {
+                    if (SmoothCrvJointsOptions.Echo)
+                        RhinoApp.WriteLine("No segments were replaced for this curve.");
+                }
+            }
+
+            doc.Views.Redraw();
+            return processedCount > 0 ? Result.Success : Result.Failure;
+        }
+
+        private Result ShowDialogAndCommit(RhinoDoc doc, List<ObjRef> validRefs, List<PolyCurve> inputCurves)
+        {
             doc.Objects.UnselectAll();
             doc.Views.Redraw();
 
@@ -117,180 +251,40 @@ namespace CADacombs.Commands.Modeling.Curves
             return processedCount > 0 ? Result.Success : Result.Failure;
         }
 
-        private Result RunScripted(RhinoDoc doc)
+        private static void ApplyCliOptionValues(
+            OptionDouble optMinKink,
+            OptionToggle optLimitDev,
+            OptionDouble optDevTol,
+            OptionToggle optDeleteInput,
+            OptionToggle optDebug)
         {
-            var go = new GetObject();
-            go.SetCommandPrompt("Select polycurves to smooth joints");
-            go.GeometryFilter = ObjectType.Curve;
-            go.SubObjectSelect = false;
-            go.GroupSelect = true;
-            go.AcceptNumber(true, true);
+            SmoothCrvJointsOptions.MinKinkAngle = optMinKink.CurrentValue > 0.0
+                ? optMinKink.CurrentValue
+                : 5.0;
 
-            go.SetCustomGeometryFilter((RhinoObject rhObj, GeometryBase geom, ComponentIndex compIdx) =>
-            {
-                if (rhObj.ObjectType == ObjectType.InstanceReference) return false;
-                return geom is PolyCurve;
-            });
+            SmoothCrvJointsOptions.LimitCrvDev = optLimitDev.CurrentValue;
+            SmoothCrvJointsOptions.DevTol = optDevTol.CurrentValue > 0.0
+                ? optDevTol.CurrentValue
+                : SmoothCrvJointsOptions.GetDefaultDevTol();
 
-            while (true)
-            {
-                go.ClearCommandOptions();
+            SmoothCrvJointsOptions.DeleteInput = optDeleteInput.CurrentValue;
+            SmoothCrvJointsOptions.Debug = optDebug.CurrentValue;
+        }
 
-                int optContinuity = go.AddOptionList("Continuity", _continuityOptions, SmoothCrvJointsOptions.ContinuityMode);
-
-                var optMinKink = new OptionDouble(SmoothCrvJointsOptions.MinKinkAngle);
-                go.AddOptionDouble("MinKinkAngle", ref optMinKink);
-
-                int idxLineMode = go.AddOptionList("Lines", _lineModeNames, SmoothCrvJointsOptions.LineMode);
-                int idxArcMode = go.AddOptionList("Arcs", _arcModeNames, SmoothCrvJointsOptions.ArcMode);
-                int idxNurbsMode = go.AddOptionList("NURBS", _nurbsModeNames, SmoothCrvJointsOptions.NurbsMode);
-                int idxIncr = go.AddOptionList("IncrAsNeeded", _incrNames, SmoothCrvJointsOptions.IncrAsNeeded);
-                int idxPreserveOpen = go.AddOptionList("PreserveOpenEnds", _preserveOpenNames, SmoothCrvJointsOptions.PreserveOpenEnds);
-
-                var optLimitDev = new OptionToggle(SmoothCrvJointsOptions.LimitCrvDev, "No", "Yes");
-                var optDevTol = new OptionDouble(SmoothCrvJointsOptions.DevTol);
-                go.AddOptionToggle("LimitCrvDev", ref optLimitDev);
-                if (SmoothCrvJointsOptions.LimitCrvDev)
-                {
-                    go.AddOptionDouble("DevTol", ref optDevTol);
-                }
-
-                var optSkip = new OptionToggle(SmoothCrvJointsOptions.SkipIfAlreadyAtContinuity, "Process", "Skip");
-                var optPosTol = new OptionDouble(SmoothCrvJointsOptions.PosTol);
-                var optSkipAngle = new OptionDouble(SmoothCrvJointsOptions.SkipAngleTolDeg);
-                var optSkipCurv = new OptionDouble(SmoothCrvJointsOptions.SkipCurvTolPct);
-
-                go.AddOptionToggle("IfAlreadyAtContinuity", ref optSkip);
-                if (SmoothCrvJointsOptions.SkipIfAlreadyAtContinuity)
-                {
-                    go.AddOptionDouble("PosTol", ref optPosTol);
-                    go.AddOptionDouble("SkipAngleTol", ref optSkipAngle);
-                    if (SmoothCrvJointsOptions.ContinuityMode >= 1)
-                    {
-                        go.AddOptionDouble("SkipCurvRelPct", ref optSkipCurv);
-                    }
-                }
-
-                var optPrevInflections = new OptionToggle(SmoothCrvJointsOptions.PreventExtraInflections, "Allow", "Reject");
-                var optPreserveIntCont = new OptionToggle(SmoothCrvJointsOptions.PreserveInternalContinuity, "AllowDegrade", "Preserve");
-
-                go.AddOptionToggle("ExtraInflections", ref optPrevInflections);
-                go.AddOptionToggle("InternalCont", ref optPreserveIntCont);
-
-                int idxMaxInt = -1;
-                if (SmoothCrvJointsOptions.PreserveInternalContinuity)
-                {
-                    idxMaxInt = go.AddOptionList("MaxInternalCont", _maxIntNames, SmoothCrvJointsOptions.MaxInternalContinuity == 3 ? 1 : 0);
-                }
-
-                var optAction = new OptionToggle(SmoothCrvJointsOptions.DeleteInput, "No", "Yes");
-                var optEcho = new OptionToggle(SmoothCrvJointsOptions.Echo, "No", "Yes");
-                var optDebug = new OptionToggle(SmoothCrvJointsOptions.Debug, "No", "Yes");
-
-                go.AddOptionToggle("DeleteInput", ref optAction);
-                go.AddOptionToggle("Echo", ref optEcho);
-                go.AddOptionToggle("Debug", ref optDebug);
-
-                GetResult res = go.GetMultiple(1, 0);
-
-                if (res == GetResult.Number)
-                {
-                    double num = go.Number();
-                    SmoothCrvJointsOptions.DevTol = num > 0.0 ? num : SmoothCrvJointsOptions.GetDefaultDevTol();
-                    SmoothCrvJointsOptions.Save(this.Settings);
-                    continue;
-                }
-                else if (res == GetResult.Option)
-                {
-                    var opt = go.Option();
-                    if (opt.Index == optContinuity) SmoothCrvJointsOptions.ContinuityMode = opt.CurrentListOptionIndex;
-                    else if (opt.Index == idxLineMode) SmoothCrvJointsOptions.LineMode = opt.CurrentListOptionIndex;
-                    else if (opt.Index == idxArcMode) SmoothCrvJointsOptions.ArcMode = opt.CurrentListOptionIndex;
-                    else if (opt.Index == idxNurbsMode) SmoothCrvJointsOptions.NurbsMode = opt.CurrentListOptionIndex;
-                    else if (opt.Index == idxIncr) SmoothCrvJointsOptions.IncrAsNeeded = opt.CurrentListOptionIndex;
-                    else if (opt.Index == idxPreserveOpen) SmoothCrvJointsOptions.PreserveOpenEnds = opt.CurrentListOptionIndex;
-                    else if (idxMaxInt != -1 && opt.Index == idxMaxInt) SmoothCrvJointsOptions.MaxInternalContinuity = opt.CurrentListOptionIndex == 1 ? 3 : 2;
-
-                    SmoothCrvJointsOptions.MinKinkAngle = optMinKink.CurrentValue > 0.0 ? optMinKink.CurrentValue : 5.0;
-
-                    SmoothCrvJointsOptions.LimitCrvDev = optLimitDev.CurrentValue;
-                    SmoothCrvJointsOptions.DevTol = optDevTol.CurrentValue > 0.0 ? optDevTol.CurrentValue : SmoothCrvJointsOptions.GetDefaultDevTol();
-
-                    SmoothCrvJointsOptions.SkipIfAlreadyAtContinuity = optSkip.CurrentValue;
-                    SmoothCrvJointsOptions.PosTol = optPosTol.CurrentValue > 0.0 ? optPosTol.CurrentValue : SmoothCrvJointsOptions.GetDefaultPosTol();
-                    SmoothCrvJointsOptions.SkipAngleTolDeg = optSkipAngle.CurrentValue > 0.0 ? optSkipAngle.CurrentValue : SmoothCrvJointsOptions.GetDefaultAngleTolDeg();
-                    SmoothCrvJointsOptions.SkipCurvTolPct = optSkipCurv.CurrentValue > 0.0 ? optSkipCurv.CurrentValue : SmoothCrvJointsOptions.GetDefaultCurvMagTolPct();
-
-                    SmoothCrvJointsOptions.PreventExtraInflections = optPrevInflections.CurrentValue;
-                    SmoothCrvJointsOptions.PreserveInternalContinuity = optPreserveIntCont.CurrentValue;
-
-                    SmoothCrvJointsOptions.DeleteInput = optAction.CurrentValue;
-                    SmoothCrvJointsOptions.Echo = optEcho.CurrentValue;
-                    SmoothCrvJointsOptions.Debug = optDebug.CurrentValue;
-
-                    SmoothCrvJointsOptions.Save(this.Settings);
-                    continue;
-                }
-                else if (res == GetResult.Object)
-                {
-                    break;
-                }
-                return Result.Cancel;
-            }
-
-            ObjRef[] objRefs = go.Objects();
-            if (objRefs == null || objRefs.Length == 0) return Result.Cancel;
-
-            int processedCount = 0;
+        private static void CollectValidPolyCurves(ObjRef[] objRefs, out List<ObjRef> validRefs, out List<PolyCurve> inputCurves)
+        {
+            validRefs = new List<ObjRef>();
+            inputCurves = new List<PolyCurve>();
+            if (objRefs == null) return;
 
             foreach (var objRef in objRefs)
             {
-                PolyCurve originalPc = objRef.Curve() as PolyCurve;
-                if (originalPc == null) continue;
-
-                if (SmoothCrvJointsOptions.Debug)
+                if (objRef?.Curve() is PolyCurve pc)
                 {
-                    RhinoApp.WriteLine($"--- Processing PolyCurve ({originalPc.SegmentCount} Segments) ---");
-                }
-
-                Curve newCurve = PolyCurveSmoothingSolver.Solve(
-                    originalPc,
-                    continuityMode: SmoothCrvJointsOptions.ContinuityMode,
-                    minKinkAngle: SmoothCrvJointsOptions.MinKinkAngle,
-                    skipAngleTolDeg: SmoothCrvJointsOptions.SkipAngleTolDeg,
-                    skipCurvTolPct: SmoothCrvJointsOptions.SkipCurvTolPct,
-                    devTol: SmoothCrvJointsOptions.DevTol,
-                    skipIfAlreadyAtContinuity: SmoothCrvJointsOptions.SkipIfAlreadyAtContinuity,
-                    limitCrvDev: SmoothCrvJointsOptions.LimitCrvDev,
-                    lineMode: SmoothCrvJointsOptions.LineMode,
-                    arcMode: SmoothCrvJointsOptions.ArcMode,
-                    nurbsMode: SmoothCrvJointsOptions.NurbsMode,
-                    incrAsNeeded: SmoothCrvJointsOptions.IncrAsNeeded,
-                    preventExtraInflections: SmoothCrvJointsOptions.PreventExtraInflections,
-                    preserveInternalContinuity: SmoothCrvJointsOptions.PreserveInternalContinuity,
-                    maxInternalContinuity: SmoothCrvJointsOptions.MaxInternalContinuity,
-                    preserveOpenEnds: SmoothCrvJointsOptions.PreserveOpenEnds,
-                    posTol: SmoothCrvJointsOptions.PosTol,
-                    globalRefCurve: null,
-                    globalDevTol: double.MaxValue,
-                    debug: SmoothCrvJointsOptions.Debug
-                );
-
-                if (newCurve != null && !ReferenceEquals(newCurve, originalPc))
-                {
-                    ProcessResults(doc, objRef, originalPc, newCurve);
-                    newCurve.Dispose();
-                    processedCount++;
-                }
-                else
-                {
-                    if (SmoothCrvJointsOptions.Echo)
-                        RhinoApp.WriteLine("No segments were replaced for this curve.");
+                    validRefs.Add(objRef);
+                    inputCurves.Add(pc);
                 }
             }
-
-            doc.Views.Redraw();
-            return processedCount > 0 ? Result.Success : Result.Failure;
         }
 
         private void ProcessResults(RhinoDoc doc, ObjRef objRef, Curve originalCrv, Curve newCrv)
@@ -323,11 +317,11 @@ namespace CADacombs.Commands.Modeling.Curves
                 double? radPre = RadiusMinimaMath.GetMinimumRadius(originalCrv);
                 double? radPost = RadiusMinimaMath.GetMinimumRadius(newCrv);
 
-                string sRadPre = radPre.HasValue ? FormatUtils.FormatDistance(radPre.Value, prec) : "(None)";
-                string sRadPost = radPost.HasValue ? FormatUtils.FormatDistance(radPost.Value, prec) : "(None)";
+                string sRadPre = radPre.HasValue ? FormatUtils.FormatForReport(radPre.Value, prec) : "(None)";
+                string sRadPost = radPost.HasValue ? FormatUtils.FormatForReport(radPost.Value, prec) : "(None)";
 
                 double maxDev = CurveMatchMath.GetMaximumDeviation(originalCrv, newCrv);
-                string sDev = FormatUtils.FormatDistance(maxDev, prec);
+                string sDev = FormatUtils.FormatForReport(maxDev, prec);
 
                 RhinoApp.WriteLine($"InflectionCount:{infPre}->{infPost}  MinimumRadius:{sRadPre}->{sRadPost}  Deviation:{sDev}");
             }

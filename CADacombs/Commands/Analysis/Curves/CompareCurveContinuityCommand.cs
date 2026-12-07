@@ -232,7 +232,7 @@ namespace CADacombs.Commands.Analysis.Curves
                     sb.Append("  3rd derivative vector differences: ");
                     double angleD3 = RhinoMath.ToDegrees(Vector3d.VectorAngle(dA[3], dB[3]));
                     double magD3 = Math.Abs(dA[3].Length - dB[3].Length);
-                    sb.AppendLine($"{Math.Round(angleD3, prec).ToString($"F{prec}")} degrees, {FormatUtils.FormatDistance(magD3, prec)} magnitude");
+                    sb.AppendLine($"{Math.Round(angleD3, prec).ToString($"F{prec}")} degrees, {FormatUtils.FormatForReport(magD3, prec)} magnitude");
                 }
             }
 
@@ -256,7 +256,7 @@ namespace CADacombs.Commands.Analysis.Curves
                     sb.Append("  2nd derivative vector differences: ");
                     double angleD2 = RhinoMath.ToDegrees(Vector3d.VectorAngle(dA[2], dB[2]));
                     double magD2 = Math.Abs(dA[2].Length - dB[2].Length);
-                    sb.AppendLine($"{Math.Round(angleD2, prec).ToString($"F{prec}")} degrees, {FormatUtils.FormatDistance(magD2, prec)} magnitude");
+                    sb.AppendLine($"{Math.Round(angleD2, prec).ToString($"F{prec}")} degrees, {FormatUtils.FormatForReport(magD2, prec)} magnitude");
                 }
             }
 
@@ -268,7 +268,7 @@ namespace CADacombs.Commands.Analysis.Curves
                 sb.Append("  1st derivative vector differences: ");
                 double angleD1 = RhinoMath.ToDegrees(Vector3d.VectorAngle(dA[1], dB[1]));
                 double magD1 = Math.Abs(dA[1].Length - dB[1].Length);
-                sb.AppendLine($"{Math.Round(angleD1, prec).ToString($"F{prec}")} degrees, {FormatUtils.FormatDistance(magD1, prec)} magnitude");
+                sb.AppendLine($"{Math.Round(angleD1, prec).ToString($"F{prec}")} degrees, {FormatUtils.FormatForReport(magD1, prec)} magnitude");
             }
 
             double dist = vA.Pt.DistanceTo(vB.Pt);

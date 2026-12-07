@@ -69,13 +69,23 @@ namespace CADacombs.Core.Curves
             }
 
             bool[] isSegWithinTol = new bool[atomicSegs.Length];
+            Curve[] atomicConverted = new Curve[atomicSegs.Length];
+            double[] atomicDev = new double[atomicSegs.Length];
+
             for (int i = 0; i < atomicSegs.Length; i++)
             {
                 if (atomicSegs[i] == null) continue;
                 var eval = evaluator(atomicSegs[i]);
-                isSegWithinTol[i] = (eval.Converted != null &&
-                                     IsWithinDeviationTolerance(atomicSegs[i], eval.Converted, eval.Deviation, tolByRatio, tolRatio, devTol));
-                if (eval.Converted != null && !ReferenceEquals(eval.Converted, atomicSegs[i]) && !ReferenceEquals(eval.Converted, ncIn))
+                if (eval.Converted != null &&
+                    IsWithinDeviationTolerance(atomicSegs[i], eval.Converted, eval.Deviation, tolByRatio, tolRatio, devTol))
+                {
+                    isSegWithinTol[i] = true;
+                    atomicConverted[i] = ReferenceEquals(eval.Converted, atomicSegs[i])
+                        ? eval.Converted.DuplicateCurve()
+                        : eval.Converted;
+                    atomicDev[i] = eval.Deviation;
+                }
+                else if (eval.Converted != null && !ReferenceEquals(eval.Converted, atomicSegs[i]) && !ReferenceEquals(eval.Converted, ncIn))
                 {
                     eval.Converted.Dispose();
                 }
@@ -83,6 +93,7 @@ namespace CADacombs.Core.Curves
 
             if (!isSegWithinTol.Contains(true))
             {
+                DisposeCurveArray(atomicConverted, ncIn);
                 DisposeAtomicSegments(atomicSegs, null);
                 return null;
             }
@@ -103,8 +114,6 @@ namespace CADacombs.Core.Curves
 
             while (segIdx < atomicSegs.Length)
             {
-                RhinoApp.Wait();
-
                 if (!isSegWithinTol[segIdx] || atomicSegs[segIdx] == null)
                 {
                     blocks.Add(new Block { StartIdx = segIdx, EndIdx = segIdx + 1, IsValid = false, ConvertedCurve = null, Dev = 0.0 });
@@ -112,13 +121,15 @@ namespace CADacombs.Core.Curves
                     continue;
                 }
 
-                int j;
-                Curve lastValidSeg = null;
-                double lastValidDev = 0.0;
+                // Reuse the already-evaluated single-span conversion for j == segIdx instead of re-trimming and re-solving
+                Curve lastValidSeg = atomicConverted[segIdx];
+                atomicConverted[segIdx] = null;
+                double lastValidDev = atomicDev[segIdx];
+                int j = segIdx + 1;
 
-                for (j = segIdx; j < atomicSegs.Length; j++)
+                for (; j < atomicSegs.Length; j++)
                 {
-                    if (j > segIdx && enforceMinKink && hasHardKinkBefore[j]) break;
+                    if (enforceMinKink && hasHardKinkBefore[j]) break;
                     if (!isSegWithinTol[j] || atomicSegs[j] == null) break;
 
                     Curve concatSeg = ncIn.Trim(new Interval(tNodes[segIdx], tNodes[j + 1]));
@@ -157,6 +168,9 @@ namespace CADacombs.Core.Curves
                     segIdx++;
                 }
             }
+
+            // Any individual atomicConverted[k] spans absorbed into multi-span blocks are no longer needed
+            DisposeCurveArray(atomicConverted, ncIn);
 
             // Closed Curve Seam Healing (skipped if the closed seam itself is an intentional >= minKinkAngleDeg corner)
             bool seamIsHardKink = enforceMinKink &&
@@ -460,6 +474,17 @@ namespace CADacombs.Core.Curves
                     return;
             }
             cand.Dispose();
+        }
+
+        private static void DisposeCurveArray(Curve[] curves, Curve ownerGuard)
+        {
+            if (curves == null) return;
+            for (int i = 0; i < curves.Length; i++)
+            {
+                if (curves[i] != null && !ReferenceEquals(curves[i], ownerGuard))
+                    curves[i].Dispose();
+                curves[i] = null;
+            }
         }
 
         private static void DisposeAtomicSegments(Curve[] atomicSegs, List<Curve> keptSegments)

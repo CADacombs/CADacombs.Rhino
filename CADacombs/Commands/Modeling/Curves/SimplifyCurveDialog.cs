@@ -121,6 +121,11 @@ namespace CADacombs.Commands.Modeling.Curves
         private Button _btnOk;
         private Button _btnCancel;
 
+        private string _initDistTolText;
+        private string _initMinSegLenText;
+        private string _initLineDistTolText;
+        private string _initArcBulgeTolText;
+
         private bool _previewPending = false;
         private bool _isUpdatingTextProgrammatically = false;
         private bool _hasAppliedMeasuredSize = false;
@@ -470,16 +475,23 @@ namespace CADacombs.Commands.Modeling.Curves
 
         private void CreateControls()
         {
+            int prec = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision : 4;
+
             _tabActiveFont = new Font(SystemFont.Bold, 9);
             _tabInactiveFont = new Font(SystemFont.Default, 9);
+
+            _initDistTolText = FormatUtils.FormatForInput(SimplifyCrvOptions.DistanceTolerance, prec);
+            _initMinSegLenText = FormatUtils.FormatForInput(SimplifyCrvOptions.MinSegmentLength, prec);
+            _initLineDistTolText = FormatUtils.FormatForInput(SimplifyCrvOptions.LineDistanceTolerance, prec);
+            _initArcBulgeTolText = FormatUtils.FormatForInput(SimplifyCrvOptions.ArcBulgeTolerance, prec);
 
             // --- TOP GLOBAL CONTROLS ---
             _txtDistTol = new TextBox
             {
-                Text = SimplifyCrvOptions.DistanceTolerance.ToString("G"),
+                Text = _initDistTolText,
                 ToolTip = "Maximum perpendicular distance deviation from the original curve."
             };
-            _txtMinSegLen = new TextBox { Text = SimplifyCrvOptions.MinSegmentLength.ToString("G") };
+            _txtMinSegLen = new TextBox { Text = _initMinSegLenText };
 
             _txtMinKinkAngle = new TextBox
             {
@@ -511,10 +523,10 @@ namespace CADacombs.Commands.Modeling.Curves
 
             // --- TAB 1: ANALYTIC ---
             _chkSpansToLines = new CheckBox { Text = "Convert spans to lines", Checked = SimplifyCrvOptions.ConvertLines };
-            _txtLineDistTol = new TextBox { Text = SimplifyCrvOptions.LineDistanceTolerance.ToString("G") };
+            _txtLineDistTol = new TextBox { Text = _initLineDistTolText };
 
             _chkSpansToArcs = new CheckBox { Text = "Convert spans to arcs", Checked = SimplifyCrvOptions.ConvertArcs };
-            _txtArcBulgeTol = new TextBox { Text = SimplifyCrvOptions.ArcBulgeTolerance.ToString("G") };
+            _txtArcBulgeTol = new TextBox { Text = _initArcBulgeTolText };
 
             _chkPolylineOutput = new CheckBox
             {
@@ -1405,6 +1417,12 @@ namespace CADacombs.Commands.Modeling.Curves
             _typingTimer.Start();
         }
 
+        private double GetEffectiveTolerance(TextBox tb, string initialFormattedText, double exactOptionValue)
+        {
+            if (tb.Text == initialFormattedText) return exactOptionValue;
+            return double.Parse(tb.Text);
+        }
+
         private void OnTypingTimerElapsed(object sender, EventArgs e)
         {
             _typingTimer.Stop();
@@ -1413,14 +1431,47 @@ namespace CADacombs.Commands.Modeling.Curves
             {
                 bool allValid = true;
                 _isUpdatingTextProgrammatically = true;
+                int prec = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision : 4;
 
-                double ProcessBox(TextBox tb, double defaultVal)
+                bool ProcessExactBox(TextBox tb, ref string initText, ref double backingVal, double defaultVal)
                 {
                     if (!double.TryParse(tb.Text, out double val))
                     {
                         tb.BackgroundColor = Colors.LightPink;
-                        allValid = false;
-                        return double.NaN;
+                        return false;
+                    }
+
+                    bool changed = false;
+
+                    if (val < 0.0)
+                    {
+                        val = defaultVal;
+                        changed = true;
+                    }
+                    else if (val < RhinoMath.ZeroTolerance)
+                    {
+                        val = RhinoMath.ZeroTolerance;
+                        changed = true;
+                    }
+
+                    if (changed)
+                    {
+                        backingVal = val;
+                        initText = FormatUtils.FormatForInput(val, prec);
+                        tb.Text = initText;
+                        tb.CaretIndex = 0;
+                    }
+
+                    tb.BackgroundColor = Colors.White;
+                    return true;
+                }
+
+                bool ProcessSimpleBox(TextBox tb, double defaultVal)
+                {
+                    if (!double.TryParse(tb.Text, out double val))
+                    {
+                        tb.BackgroundColor = Colors.LightPink;
+                        return false;
                     }
 
                     bool changed = false;
@@ -1443,14 +1494,24 @@ namespace CADacombs.Commands.Modeling.Curves
                     }
 
                     tb.BackgroundColor = Colors.White;
-                    return val;
+                    return true;
                 }
 
-                ProcessBox(_txtDistTol, SimplifyCrvOptions.GetDefaultDistTol());
-                ProcessBox(_txtMinKinkAngle, 5.0);
-                ProcessBox(_txtLineDistTol, SimplifyCrvOptions.GetDefaultLineTol());
-                ProcessBox(_txtArcBulgeTol, SimplifyCrvOptions.GetDefaultArcBulgeTol());
-                ProcessBox(_txtMinSegLen, SimplifyCrvOptions.GetDefaultMinSegLength());
+                double distOpt = SimplifyCrvOptions.DistanceTolerance;
+                double lineOpt = SimplifyCrvOptions.LineDistanceTolerance;
+                double arcBulgeOpt = SimplifyCrvOptions.ArcBulgeTolerance;
+                double minSegOpt = SimplifyCrvOptions.MinSegmentLength;
+
+                allValid &= ProcessExactBox(_txtDistTol, ref _initDistTolText, ref distOpt, SimplifyCrvOptions.GetDefaultDistTol());
+                allValid &= ProcessSimpleBox(_txtMinKinkAngle, 5.0);
+                allValid &= ProcessExactBox(_txtLineDistTol, ref _initLineDistTolText, ref lineOpt, SimplifyCrvOptions.GetDefaultLineTol());
+                allValid &= ProcessExactBox(_txtArcBulgeTol, ref _initArcBulgeTolText, ref arcBulgeOpt, SimplifyCrvOptions.GetDefaultArcBulgeTol());
+                allValid &= ProcessExactBox(_txtMinSegLen, ref _initMinSegLenText, ref minSegOpt, SimplifyCrvOptions.GetDefaultMinSegLength());
+
+                SimplifyCrvOptions.DistanceTolerance = distOpt;
+                SimplifyCrvOptions.LineDistanceTolerance = lineOpt;
+                SimplifyCrvOptions.ArcBulgeTolerance = arcBulgeOpt;
+                SimplifyCrvOptions.MinSegmentLength = minSegOpt;
 
                 _isUpdatingTextProgrammatically = false;
 
@@ -1549,11 +1610,16 @@ namespace CADacombs.Commands.Modeling.Curves
                 _typingTimer.Dispose();
             }
 
-            if (double.TryParse(_txtDistTol.Text, out double dTol)) SimplifyCrvOptions.DistanceTolerance = dTol;
-            if (double.TryParse(_txtLineDistTol.Text, out double lTol)) SimplifyCrvOptions.LineDistanceTolerance = lTol;
-            if (double.TryParse(_txtMinSegLen.Text, out double sTol)) SimplifyCrvOptions.MinSegmentLength = sTol;
-            if (double.TryParse(_txtArcBulgeTol.Text, out double abTol)) SimplifyCrvOptions.ArcBulgeTolerance = abTol;
-            if (double.TryParse(_txtMinKinkAngle.Text, out double aTol)) SimplifyCrvOptions.MinKinkAngle = aTol;
+            if (_txtDistTol.Text != _initDistTolText && double.TryParse(_txtDistTol.Text, out double dTol))
+                SimplifyCrvOptions.DistanceTolerance = dTol;
+            if (_txtLineDistTol.Text != _initLineDistTolText && double.TryParse(_txtLineDistTol.Text, out double lTol))
+                SimplifyCrvOptions.LineDistanceTolerance = lTol;
+            if (_txtMinSegLen.Text != _initMinSegLenText && double.TryParse(_txtMinSegLen.Text, out double sTol))
+                SimplifyCrvOptions.MinSegmentLength = sTol;
+            if (_txtArcBulgeTol.Text != _initArcBulgeTolText && double.TryParse(_txtArcBulgeTol.Text, out double abTol))
+                SimplifyCrvOptions.ArcBulgeTolerance = abTol;
+            if (double.TryParse(_txtMinKinkAngle.Text, out double aTol))
+                SimplifyCrvOptions.MinKinkAngle = aTol;
 
             SimplifyCrvOptions.PriorityMode = Math.Max(0, Math.Min(1, _dropPriority.SelectedIndex));
 
@@ -1678,7 +1744,7 @@ namespace CADacombs.Commands.Modeling.Curves
             sb.AppendLine($"           Lines={SafeName(lineModeNames, _dropSmoothLineMode.SelectedIndex)} | Arcs={SafeName(arcModeNames, _dropSmoothArcMode.SelectedIndex)} | NURBS={SafeName(nurbsModeNames, _dropSmoothNurbsMode.SelectedIndex)} | Incr={incrNames[incrIdx]}");
             sb.AppendLine($"           RejectInflections={OnOff(_chkSmoothPreventInflections)} | PreserveKnotCont={OnOff(_chkSmoothPreserveInternalCont)} (thru {(_rbSmoothIntG3.Checked ? "G3" : "G2")})");
             sb.AppendLine($"Diag     : Clipboard={OnOff(_chkReportToClipboard)} | DebugLog={OnOff(_chkDebug)}");
-            sb.AppendLine($"Results  : PreviewPending={_previewPending} | Processed={_lastProcessedCount}/{_inputCurves.Count} | HasChanges={HasChanges} | MaxDev={FormatUtils.FormatDistance(MaxDeviation, prec)} ({MaxDeviation:E3})");
+            sb.AppendLine($"Results  : PreviewPending={_previewPending} | Processed={_lastProcessedCount}/{_inputCurves.Count} | HasChanges={HasChanges} | MaxDev={FormatUtils.FormatForReport(MaxDeviation, prec)} ({MaxDeviation:E3})");
 
             if (_lastInStats != null && _lastOutStats != null)
             {
@@ -1766,7 +1832,7 @@ namespace CADacombs.Commands.Modeling.Curves
             int prec = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision : 4;
             _statusSlot.Content = _statusRow;
             _lblProcessedCount.Text = $"Processed {processedCount} curve(s).";
-            _lblMaxDev.Text = $"Max dev: {FormatUtils.FormatDistance(maxDev, prec)}";
+            _lblMaxDev.Text = $"Max dev: {FormatUtils.FormatForReport(maxDev, prec)}";
         }
 
         private void EnsureBaselineStats()
@@ -1840,8 +1906,8 @@ namespace CADacombs.Commands.Modeling.Curves
                 return OriginalCacheKey;
 
             var inv = CultureInfo.InvariantCulture;
-            double distTol = double.Parse(_txtDistTol.Text);
-            double minSegLen = double.Parse(_txtMinSegLen.Text);
+            double distTol = GetEffectiveTolerance(_txtDistTol, _initDistTolText, SimplifyCrvOptions.DistanceTolerance);
+            double minSegLen = GetEffectiveTolerance(_txtMinSegLen, _initMinSegLenText, SimplifyCrvOptions.MinSegmentLength);
             double minKink = double.Parse(_txtMinKinkAngle.Text);
             bool hasTypeConversion = (_chkSpansToLines.Checked == true) ||
                                      (_chkSpansToArcs.Checked == true) ||
@@ -1856,7 +1922,7 @@ namespace CADacombs.Commands.Modeling.Curves
 
             if (_chkSpansToLines.Checked == true)
             {
-                double lineTol = double.Parse(_txtLineDistTol.Text);
+                double lineTol = GetEffectiveTolerance(_txtLineDistTol, _initLineDistTolText, SimplifyCrvOptions.LineDistanceTolerance);
                 sb.Append("|L:").Append(lineTol.ToString("R", inv));
             }
             else
@@ -1866,7 +1932,7 @@ namespace CADacombs.Commands.Modeling.Curves
 
             if (_chkSpansToArcs.Checked == true)
             {
-                double arcBulgeTol = double.Parse(_txtArcBulgeTol.Text);
+                double arcBulgeTol = GetEffectiveTolerance(_txtArcBulgeTol, _initArcBulgeTolText, SimplifyCrvOptions.ArcBulgeTolerance);
                 sb.Append("|A:").Append(arcBulgeTol.ToString("R", inv));
             }
             else
@@ -2025,11 +2091,11 @@ namespace CADacombs.Commands.Modeling.Curves
 
             using (var escape = new EscapeTracker())
             {
-                double distTol = double.Parse(_txtDistTol.Text);
-                double lineTol = double.Parse(_txtLineDistTol.Text);
+                double distTol = GetEffectiveTolerance(_txtDistTol, _initDistTolText, SimplifyCrvOptions.DistanceTolerance);
+                double lineTol = GetEffectiveTolerance(_txtLineDistTol, _initLineDistTolText, SimplifyCrvOptions.LineDistanceTolerance);
                 double minKinkAngleDeg = double.Parse(_txtMinKinkAngle.Text);
-                double arcBulgeTol = double.Parse(_txtArcBulgeTol.Text);
-                double minSegLen = double.Parse(_txtMinSegLen.Text);
+                double arcBulgeTol = GetEffectiveTolerance(_txtArcBulgeTol, _initArcBulgeTolText, SimplifyCrvOptions.ArcBulgeTolerance);
+                double minSegLen = GetEffectiveTolerance(_txtMinSegLen, _initMinSegLenText, SimplifyCrvOptions.MinSegmentLength);
 
                 List<int> targets = new List<int>();
                 for (int i = 0; i < BezierDegreeValues.Length; i++)

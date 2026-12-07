@@ -484,10 +484,10 @@ namespace CADacombs.Commands.Modeling.Curves
             _ddNurbsMode.Items.Add("Deform");
             _ddNurbsMode.SelectedIndex = Math.Max(0, Math.Min(2, SmoothCrvJointsOptions.NurbsMode));
 
-            _initDevTolText = FormatUtils.FormatTolerance(SmoothCrvJointsOptions.DevTol, prec);
-            _initPosTolText = FormatUtils.FormatTolerance(SmoothCrvJointsOptions.PosTol, prec);
-            _initAngleTolText = FormatUtils.FormatTolerance(SmoothCrvJointsOptions.SkipAngleTolDeg, prec);
-            _initCurvTolText = FormatUtils.FormatTolerance(SmoothCrvJointsOptions.SkipCurvTolPct, prec);
+            _initDevTolText = FormatUtils.FormatForInput(SmoothCrvJointsOptions.DevTol, prec);
+            _initPosTolText = FormatUtils.FormatForInput(SmoothCrvJointsOptions.PosTol, prec);
+            _initAngleTolText = FormatUtils.FormatForInput(SmoothCrvJointsOptions.SkipAngleTolDeg, prec);
+            _initCurvTolText = FormatUtils.FormatForInput(SmoothCrvJointsOptions.SkipCurvTolPct, prec);
 
             _chkLimitDev = new CheckBox
             {
@@ -1092,7 +1092,7 @@ namespace CADacombs.Commands.Modeling.Curves
                     if (val <= 0.0)
                     {
                         backingVal = defaultVal;
-                        initText = FormatUtils.FormatTolerance(defaultVal, prec);
+                        initText = FormatUtils.FormatForInput(defaultVal, prec);
                         tb.Text = initText;
                         tb.CaretIndex = 0;
                     }
@@ -1242,7 +1242,7 @@ namespace CADacombs.Commands.Modeling.Curves
             int prec = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision : 4;
             _statusSlot.Content = _lblProcessedCount;
             _lblProcessedCount.Text = $"Modified {modifiedCount}/{processedCount} curve(s).";
-            _lblMaxDev.Text = $"Max dev: {FormatUtils.FormatDistance(maxDev, prec)}";
+            _lblMaxDev.Text = $"Max dev: {FormatUtils.FormatForReport(maxDev, prec)}";
         }
 
         private void EnsureBaselineMetrics()
@@ -1290,8 +1290,8 @@ namespace CADacombs.Commands.Modeling.Curves
             _lastMinRadPost = radPost;
 
             int prec = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision : 4;
-            string sRadPre = radPre.HasValue ? FormatUtils.FormatDistance(radPre.Value, prec) : "(None)";
-            string sRadPost = radPost.HasValue ? FormatUtils.FormatDistance(radPost.Value, prec) : "(None)";
+            string sRadPre = radPre.HasValue ? FormatUtils.FormatForReport(radPre.Value, prec) : "(None)";
+            string sRadPost = radPost.HasValue ? FormatUtils.FormatForReport(radPost.Value, prec) : "(None)";
             _lblInflections.Text = $"Inflections: {infPre}->{infPost}";
             _lblMinRadius.Text = $"Min radius: {sRadPre}->{sRadPost}";
         }
@@ -1688,8 +1688,8 @@ namespace CADacombs.Commands.Modeling.Curves
             string[] incrNames = { "Deg", "SpanCount", "None" };
 
             int incrIdx = (_chkIncrAsNeeded.Checked ?? false) ? (_rbDeg.Checked ? 0 : 1) : 2;
-            string sRadPre = _lastMinRadPre.HasValue ? FormatUtils.FormatDistance(_lastMinRadPre.Value, prec) : "(None)";
-            string sRadPost = _lastMinRadPost.HasValue ? FormatUtils.FormatDistance(_lastMinRadPost.Value, prec) : "(None)";
+            string sRadPre = _lastMinRadPre.HasValue ? FormatUtils.FormatForReport(_lastMinRadPre.Value, prec) : "(None)";
+            string sRadPost = _lastMinRadPost.HasValue ? FormatUtils.FormatForReport(_lastMinRadPost.Value, prec) : "(None)";
 
             var sb = new StringBuilder();
             sb.AppendLine("=== CADacombs ccSmoothPolycrvJoints Report (v0.2.12-alpha) ===");
@@ -1699,7 +1699,7 @@ namespace CADacombs.Commands.Modeling.Curves
             sb.AppendLine($"MaxDistDv: {OnOff(_chkLimitDev)} (DevTol={_txtDevTol.Text}) | DeleteInput={OnOff(_chkDeleteInput)} | Thk={GetPreviewThickness()} | T/O={GetPreviewTimeoutSec()}s");
             sb.AppendLine($"More     : Incr={incrNames[incrIdx]} | RejectInflections={OnOff(_chkPreventInflections)} | PreserveKnotCont={OnOff(_chkPreserveInternalCont)} (thru {(_rbIntG3.Checked ? "G3" : "G2")})");
             sb.AppendLine($"           SkipAtCont={OnOff(_chkSkipAtCont)} (Pos={_txtPosTol.Text}, Ang={_txtAngleTol.Text} deg, Curv={_txtCurvTol.Text}%) | Clipboard={OnOff(_chkReportToClipboard)} | DebugLog={OnOff(_chkDebug)}");
-            sb.AppendLine($"Results  : PreviewPending={_previewPending} | Modified={_lastModifiedCount}/{_lastProcessedCount} | HasChanges={HasChanges} | MaxDev={FormatUtils.FormatDistance(MaxDeviation, prec)} ({MaxDeviation:E3})");
+            sb.AppendLine($"Results  : PreviewPending={_previewPending} | Modified={_lastModifiedCount}/{_lastProcessedCount} | HasChanges={HasChanges} | MaxDev={FormatUtils.FormatForReport(MaxDeviation, prec)} ({MaxDeviation:E3})");
             sb.AppendLine($"  Metrics: Inflections {_lastInfPre}->{_lastInfPost} | MinRadius {sRadPre}->{sRadPost}");
 
             if (_lastInJoints != null && _lastOutJoints != null)

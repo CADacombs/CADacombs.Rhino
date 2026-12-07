@@ -234,11 +234,59 @@ namespace CADacombs.Core.Curves
                 {
                     PolyCurve newPc = new PolyCurve();
                     bool modified = false;
-                    List<Curve> batch = new List<Curve>();
+                    var batch = new List<Curve>();
+                    var batchCachedSingle = new List<Curve>();
+                    var batchCachedDev = new List<double>();
+
+                    void ClearBatchResources()
+                    {
+                        for (int k = 0; k < batch.Count; k++)
+                            batch[k]?.Dispose();
+                        for (int k = 0; k < batchCachedSingle.Count; k++)
+                            batchCachedSingle[k]?.Dispose();
+                        batch.Clear();
+                        batchCachedSingle.Clear();
+                        batchCachedDev.Clear();
+                    }
 
                     void FlushBatch()
                     {
                         if (batch.Count == 0) return;
+
+                        // Fast path: 1-segment batch whose single atomic span was already converted during probing
+                        if (batch.Count == 1 && batchCachedSingle[0] != null)
+                        {
+                            Curve singleConv = batchCachedSingle[0];
+                            double singleDev = batchCachedDev[0];
+                            bool acceptSingle = singleConv.IsValid && singleConv.GetLength() >= minLen;
+
+                            if (acceptSingle && bulgeTol > 0.0 && singleConv is ArcCurve singleArc)
+                            {
+                                double sagitta = singleArc.Radius * (1.0 - Math.Cos(singleArc.AngleRadians * 0.5));
+                                if (sagitta < bulgeTol) acceptSingle = false;
+                            }
+
+                            if (acceptSingle)
+                            {
+                                modified = true;
+                                localDev = Math.Max(localDev, singleDev);
+                                AppendSegmentSafe(newPc, singleConv);
+                            }
+                            else
+                            {
+                                AppendSegmentSafe(newPc, batch[0]);
+                            }
+
+                            ClearBatchResources();
+                            return;
+                        }
+
+                        // Multi-segment or multi-span batch: release any single-segment probe caches before ConvertBetweenKnots
+                        for (int k = 0; k < batchCachedSingle.Count; k++)
+                        {
+                            batchCachedSingle[k]?.Dispose();
+                            batchCachedSingle[k] = null;
+                        }
 
                         Curve crvToEval = batch[0];
                         PolyCurve tempPc = null;
@@ -270,8 +318,7 @@ namespace CADacombs.Core.Curves
                                 if (!ReferenceEquals(crvToEval, batch[0]) && !ReferenceEquals(crvToEval, tempPc))
                                     crvToEval.Dispose();
                                 tempPc?.Dispose();
-                                foreach (var c in batch) c.Dispose();
-                                batch.Clear();
+                                ClearBatchResources();
                                 return;
                             }
                         }
@@ -281,11 +328,9 @@ namespace CADacombs.Core.Curves
                         tempPc?.Dispose();
 
                         foreach (var c in batch)
-                        {
                             AppendSegmentSafe(newPc, c);
-                            c.Dispose();
-                        }
-                        batch.Clear();
+
+                        ClearBatchResources();
                     }
 
                     for (int i = 0; i < pc.SegmentCount; i++)
@@ -294,9 +339,17 @@ namespace CADacombs.Core.Curves
                         Curve seg = rawSeg?.DuplicateCurve();
                         if (seg == null) continue;
 
-                        if (skipCheck(seg) ||
-                            !ProbeHasConvertibleAtomicSpan(seg, evaluator, tolByRatio, tolRatio, devTol, onlySplitAtFullyMultipleKnots, minKinkAngleDeg))
+                        Curve cachedConv = null;
+                        double cachedDev = 0.0;
+                        bool canBatch = !skipCheck(seg) &&
+                                        TryProbePolySegment(
+                                            seg, evaluator, tolByRatio, tolRatio, devTol,
+                                            onlySplitAtFullyMultipleKnots, minKinkAngleDeg,
+                                            out cachedConv, out cachedDev);
+
+                        if (!canBatch)
                         {
+                            cachedConv?.Dispose();
                             FlushBatch();
                             AppendSegmentSafe(newPc, seg);
                             seg.Dispose();
@@ -308,6 +361,8 @@ namespace CADacombs.Core.Curves
                                 FlushBatch();
                             }
                             batch.Add(seg);
+                            batchCachedSingle.Add(cachedConv);
+                            batchCachedDev.Add(cachedDev);
                         }
                     }
                     FlushBatch();
@@ -676,9 +731,10 @@ namespace CADacombs.Core.Curves
                     if (doSpansToArcs)
                     {
                         bool batchAccepted = false;
-                        Curve arcBatchRaw = ProcessSpans(
+                        var arcBatchRes = ProcessSpans(
                             analyticSeed, arcEval, cv => cv is LineCurve || cv is PolylineCurve || cv is ArcCurve,
-                            false, 0.0, distTol, minSegLen, arcBulgeTol, false, 0).Curve;
+                            false, 0.0, distTol, minSegLen, arcBulgeTol, false, 0);
+                        Curve arcBatchRaw = arcBatchRes.Curve;
 
                         if (arcBatchRaw != null && !ReferenceEquals(arcBatchRaw, analyticSeed))
                         {
@@ -687,23 +743,37 @@ namespace CADacombs.Core.Curves
                             if (standaloneArcRaw != null && standaloneArcRaw.IsValid &&
                                 CurveMatchMath.GetMaximumDeviation(inputCurve, standaloneArcRaw) <= distTol)
                             {
-                                Curve arcSolved = RunSmoothCandidate(standaloneArcRaw, allowedBez, allowedUni);
-                                standaloneArcRaw.Dispose();
-
-                                if (CurveMatchMath.GetMaximumDeviation(inputCurve, arcSolved) <= distTol &&
-                                    MeetsContinuityBaseline(arcSolved, baselineRef, baselineTiers, docAbsTol))
+                                // If arcEval only converted exact rational-NURBS arcs (Dev <= 1e-6) and currentCurve
+                                // already converted all of them into ArcCurves during SmoothJoints (e.g. D1, D3),
+                                // skip re-running the identical smoothing solve.
+                                if (doSmoothJoints &&
+                                    arcBatchRes.Dev <= 1e-6 &&
+                                    CountRationalNurbsArcs(currentCurve) == 0 &&
+                                    CountArcCurves(currentCurve) >= CountArcCurves(standaloneArcRaw))
                                 {
-                                    currentCurve.Dispose();
-                                    currentCurve = arcSolved;
-                                    baselineRef.Dispose();
-                                    baselineRef = currentCurve.DuplicateCurve();
-                                    baselineTiers = EvaluateContinuityTiers(baselineRef, docAbsTol);
-                                    anyGeometricChange = true;
+                                    standaloneArcRaw.Dispose();
                                     batchAccepted = true;
                                 }
                                 else
                                 {
-                                    arcSolved.Dispose();
+                                    Curve arcSolved = RunSmoothCandidate(standaloneArcRaw, allowedBez, allowedUni);
+                                    standaloneArcRaw.Dispose();
+
+                                    if (CurveMatchMath.GetMaximumDeviation(inputCurve, arcSolved) <= distTol &&
+                                        MeetsContinuityBaseline(arcSolved, baselineRef, baselineTiers, docAbsTol))
+                                    {
+                                        currentCurve.Dispose();
+                                        currentCurve = arcSolved;
+                                        baselineRef.Dispose();
+                                        baselineRef = currentCurve.DuplicateCurve();
+                                        baselineTiers = EvaluateContinuityTiers(baselineRef, docAbsTol);
+                                        anyGeometricChange = true;
+                                        batchAccepted = true;
+                                    }
+                                    else
+                                    {
+                                        arcSolved.Dispose();
+                                    }
                                 }
                             }
                             else
@@ -1194,6 +1264,42 @@ namespace CADacombs.Core.Curves
             }
         }
 
+        private static int CountArcCurves(Curve crv)
+        {
+            if (crv == null) return 0;
+            if (crv is ArcCurve) return 1;
+            if (crv is PolyCurve pc)
+            {
+                int count = 0;
+                for (int i = 0; i < pc.SegmentCount; i++)
+                {
+                    if (pc.SegmentCurve(i) is ArcCurve)
+                        count++;
+                }
+                return count;
+            }
+            return 0;
+        }
+
+        private static int CountRationalNurbsArcs(Curve crv)
+        {
+            if (crv == null) return 0;
+            if (crv is PolyCurve pc)
+            {
+                int count = 0;
+                for (int i = 0; i < pc.SegmentCount; i++)
+                {
+                    Curve s = pc.SegmentCurve(i);
+                    if (s is NurbsCurve snc && snc.IsRational && snc.IsArc(RhinoMath.ZeroTolerance))
+                        count++;
+                }
+                return count;
+            }
+            if (crv is NurbsCurve nc && nc.IsRational && nc.IsArc(RhinoMath.ZeroTolerance))
+                return 1;
+            return 0;
+        }
+
         private static bool ProbeHasConvertibleAtomicSpan(
             Curve seg,
             SpanConversionUtils.CurveEvaluator evaluator,
@@ -1203,6 +1309,27 @@ namespace CADacombs.Core.Curves
             bool onlySplitAtFullyMultipleKnots,
             double minKinkAngleDeg)
         {
+            bool ok = TryProbePolySegment(
+                seg, evaluator, tolByRatio, tolRatio, devTol,
+                onlySplitAtFullyMultipleKnots, minKinkAngleDeg,
+                out Curve cached, out _);
+            cached?.Dispose();
+            return ok;
+        }
+
+        private static bool TryProbePolySegment(
+            Curve seg,
+            SpanConversionUtils.CurveEvaluator evaluator,
+            bool tolByRatio,
+            double tolRatio,
+            double devTol,
+            bool onlySplitAtFullyMultipleKnots,
+            double minKinkAngleDeg,
+            out Curve cachedSingleConverted,
+            out double cachedSingleDev)
+        {
+            cachedSingleConverted = null;
+            cachedSingleDev = 0.0;
             if (seg == null) return false;
 
             bool enforceMinKink = minKinkAngleDeg >= 0.0;
@@ -1215,11 +1342,18 @@ namespace CADacombs.Core.Curves
                 if (nc.SpanCount <= 1)
                 {
                     var singleEval = evaluator(seg);
-                    bool ok = singleEval.Converted != null &&
-                              SpanConversionUtils.IsWithinDeviationTolerance(seg, singleEval.Converted, singleEval.Deviation, tolByRatio, tolRatio, devTol);
+                    if (singleEval.Converted != null &&
+                        SpanConversionUtils.IsWithinDeviationTolerance(seg, singleEval.Converted, singleEval.Deviation, tolByRatio, tolRatio, devTol))
+                    {
+                        cachedSingleConverted = ReferenceEquals(singleEval.Converted, seg)
+                            ? singleEval.Converted.DuplicateCurve()
+                            : singleEval.Converted;
+                        cachedSingleDev = singleEval.Deviation;
+                        return true;
+                    }
                     if (singleEval.Converted != null && !ReferenceEquals(singleEval.Converted, seg))
                         singleEval.Converted.Dispose();
-                    return ok;
+                    return false;
                 }
 
                 List<double> tNodes = new List<double> { nc.Domain.Min };
@@ -1241,11 +1375,18 @@ namespace CADacombs.Core.Curves
                 if (tNodes.Count <= 2)
                 {
                     var wholeEval = evaluator(seg);
-                    bool ok = wholeEval.Converted != null &&
-                              SpanConversionUtils.IsWithinDeviationTolerance(seg, wholeEval.Converted, wholeEval.Deviation, tolByRatio, tolRatio, devTol);
+                    if (wholeEval.Converted != null &&
+                        SpanConversionUtils.IsWithinDeviationTolerance(seg, wholeEval.Converted, wholeEval.Deviation, tolByRatio, tolRatio, devTol))
+                    {
+                        cachedSingleConverted = ReferenceEquals(wholeEval.Converted, seg)
+                            ? wholeEval.Converted.DuplicateCurve()
+                            : wholeEval.Converted;
+                        cachedSingleDev = wholeEval.Deviation;
+                        return true;
+                    }
                     if (wholeEval.Converted != null && !ReferenceEquals(wholeEval.Converted, seg))
                         wholeEval.Converted.Dispose();
-                    return ok;
+                    return false;
                 }
 
                 for (int i = 0; i < tNodes.Count - 1; i++)

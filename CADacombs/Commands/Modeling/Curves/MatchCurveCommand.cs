@@ -351,10 +351,10 @@ namespace CADacombs.Commands.Modeling.Curves
                 double maxDev = CurveMatchMath.GetMaximumDeviation(originalCrv, newCrv);
                 double avgDev = CurveMatchMath.GetEndSegmentAverageDeviation(originalCrv, newCrv, bT1WorkEnd);
 
-                string sRadPre = radPre.HasValue ? FormatUtils.FormatDistance(radPre.Value, prec) : "(None)";
-                string sRadPost = radPost.HasValue ? FormatUtils.FormatDistance(radPost.Value, prec) : "(None)";
+                string sRadPre = radPre.HasValue ? FormatUtils.FormatForReport(radPre.Value, prec) : "(None)";
+                string sRadPost = radPost.HasValue ? FormatUtils.FormatForReport(radPost.Value, prec) : "(None)";
 
-                RhinoApp.WriteLine($"Min Radius: {sRadPre} -> {sRadPost}  |  Max Dev: {FormatUtils.FormatDistance(maxDev, prec)}  |  Avg Dev: {FormatUtils.FormatDistance(avgDev, prec)}");
+                RhinoApp.WriteLine($"Min Radius: {sRadPre} -> {sRadPost}  |  Max Dev: {FormatUtils.FormatForReport(maxDev, prec)}  |  Avg Dev: {FormatUtils.FormatForReport(avgDev, prec)}");
             }
         }
 

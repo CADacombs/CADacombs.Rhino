@@ -561,7 +561,7 @@ namespace CADacombs.Commands.Modeling
                 {
                     _conduit.PreviewMaxErrorLine = maxRes.MaxErrorLine;
                     int prec = RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision;
-                    _conduit.PreviewMaxErrorText = $"Max: {FormatUtils.FormatDistance(maxRes.MaxDeviation, prec)}";
+                    _conduit.PreviewMaxErrorText = $"Max: {FormatUtils.FormatForReport(maxRes.MaxDeviation, prec)}";
                 }
                 else
                 {
@@ -592,7 +592,7 @@ namespace CADacombs.Commands.Modeling
             _lblProcessedCount.TextColor = SystemColors.ControlText;
 
             int prec = RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision;
-            _lblMaxDev.Text = $"Max deviation from target(s): {FormatUtils.FormatDistance(maxDev, prec)}";
+            _lblMaxDev.Text = $"Max deviation from target(s): {FormatUtils.FormatForReport(maxDev, prec)}";
             
             if (maxDev > tolerance)
             {

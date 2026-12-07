@@ -395,7 +395,7 @@ namespace CADacombs.Commands.Modeling
             _lblProcessedCount.Text = $"Processed {processedCount} surface(s).";
 
             int prec = RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision;
-            _lblMaxDev.Text = $"Max. Greville point deviation from target(s): {FormatUtils.FormatDistance(maxDev, prec)}";
+            _lblMaxDev.Text = $"Max. Greville point deviation from target(s): {FormatUtils.FormatForReport(maxDev, prec)}";
             
             if (maxDev > DrapeOptions.Tolerance)
             {

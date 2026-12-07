@@ -226,7 +226,7 @@ namespace CADacombs.Core
             }
 
             int prec = RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision;
-            string msg = $"{iterations} iterations, {sw.Elapsed.TotalSeconds:F3}s, Max deviation from target(s): {FormatUtils.FormatDistance(maxDev, prec)}";
+            string msg = $"{iterations} iterations, {sw.Elapsed.TotalSeconds:F3}s, Max deviation from target(s): {FormatUtils.FormatForReport(maxDev, prec)}";
 
             string stopReason = "";
             if (maxDev <= fTolerance) stopReason = "Converged";
@@ -304,7 +304,7 @@ namespace CADacombs.Core
             progress?.Invoke(new SolverProgress { ElapsedSeconds = sw.Elapsed.TotalSeconds, TimeoutSeconds = sw.Elapsed.TotalSeconds, CurrentError = maxDev, InitialError = maxDev, Tolerance = fTolerance });
 
             int prec = RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision;
-            string msg = $"1 iterations, {sw.Elapsed.TotalSeconds:F3}s, Max deviation from target(s): {FormatUtils.FormatDistance(maxDev, prec)}";
+            string msg = $"1 iterations, {sw.Elapsed.TotalSeconds:F3}s, Max deviation from target(s): {FormatUtils.FormatForReport(maxDev, prec)}";
 
             string stopReason = maxDev <= fTolerance ? "Converged" : "Single-step solve complete";
 
@@ -593,7 +593,7 @@ namespace CADacombs.Core
             }
 
             int prec = RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision;
-            string msg = $"{iterations} iterations, {sw.Elapsed.TotalSeconds:F3}s, Max deviation from target(s): {FormatUtils.FormatDistance(finalMaxDev, prec)}";
+            string msg = $"{iterations} iterations, {sw.Elapsed.TotalSeconds:F3}s, Max deviation from target(s): {FormatUtils.FormatForReport(finalMaxDev, prec)}";
 
             string unitStr = docUnits.ToString().ToLower();
             string stopReason = "";
@@ -781,7 +781,7 @@ namespace CADacombs.Core
             progress?.Invoke(new SolverProgress { ElapsedSeconds = sw.Elapsed.TotalSeconds, TimeoutSeconds = sw.Elapsed.TotalSeconds, CurrentError = finalMaxDev, InitialError = finalMaxDev, Tolerance = fTolerance });
 
             int prec = RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision;
-            string msg = $"1 iterations, {sw.Elapsed.TotalSeconds:F3}s, Max deviation from target(s): {FormatUtils.FormatDistance(finalMaxDev, prec)}";
+            string msg = $"1 iterations, {sw.Elapsed.TotalSeconds:F3}s, Max deviation from target(s): {FormatUtils.FormatForReport(finalMaxDev, prec)}";
             
             string stopReason = finalMaxDev <= fTolerance ? "Converged" : "Single-step solve complete";
 
