@@ -16,7 +16,8 @@ namespace CADacombs.Core.Curves
             bool preserveEndTangents,
             bool preserveEndCurvatures)
         {
-            return TryMakeUniform(crvIn, null, limitDev, devTol, preserveEndTangents, preserveEndCurvatures);
+            var res = TryMakeUniformCore(crvIn, null, limitDev, devTol, preserveEndTangents, preserveEndCurvatures, trackFailureDev: false);
+            return (res.UniformCurve, res.Deviation, res.Log);
         }
 
         // Target-degrees overload (degrees 3..5 when targetDegrees != null)
@@ -28,10 +29,35 @@ namespace CADacombs.Core.Curves
             bool preserveEndTangents,
             bool preserveEndCurvatures)
         {
-            if (crvIn == null) return (null, 0.0, "Input is null.");
+            var res = TryMakeUniformCore(crvIn, targetDegrees, limitDev, devTol, preserveEndTangents, preserveEndCurvatures, trackFailureDev: false);
+            return (res.UniformCurve, res.Deviation, res.Log);
+        }
+
+        // Detailed standalone entry point for ccConvertCrvToUniform (reports failure deviation and skipped status)
+        public static (NurbsCurve UniformCurve, double Deviation, bool WasSkipped, string Log) TryMakeUniformDetailed(
+            Curve crvIn,
+            bool limitDev,
+            double devTol,
+            KnotRemovalUtils.PreserveEndType preserveEnds)
+        {
+            bool preserveTan = preserveEnds != KnotRemovalUtils.PreserveEndType.None;
+            bool preserveCurv = preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature;
+            return TryMakeUniformCore(crvIn, null, limitDev, devTol, preserveTan, preserveCurv, trackFailureDev: true);
+        }
+
+        private static (NurbsCurve UniformCurve, double Deviation, bool WasSkipped, string Log) TryMakeUniformCore(
+            Curve crvIn,
+            IList<int> targetDegrees,
+            bool limitDev,
+            double devTol,
+            bool preserveEndTangents,
+            bool preserveEndCurvatures,
+            bool trackFailureDev)
+        {
+            if (crvIn == null) return (null, 0.0, true, "Input is null.");
 
             NurbsCurve ncIn = crvIn as NurbsCurve ?? crvIn.ToNurbsCurve();
-            if (ncIn == null) return (null, 0.0, "Failed to convert input to NurbsCurve.");
+            if (ncIn == null) return (null, 0.0, true, "Failed to convert input to NurbsCurve.");
             bool ownsNcIn = !ReferenceEquals(ncIn, crvIn);
 
             try
@@ -55,16 +81,18 @@ namespace CADacombs.Core.Curves
                         .ToList();
 
                     if (activeDegrees.Count == 0)
-                        return (null, 0.0, "No target degrees (3-5) enabled for uniform conversion.");
+                        return (null, 0.0, true, "No target degrees (3-5) enabled for uniform conversion.");
 
                     if (!ncIn.IsRational && UniformityChecker.IsUniform(ncIn) && activeDegrees.Contains(ncIn.Degree))
-                        return (null, 0.0, $"Curve is already uniform at degree {ncIn.Degree}.");
+                        return (null, 0.0, true, $"Curve is already uniform at degree {ncIn.Degree}.");
                 }
                 else
                 {
                     if (UniformityChecker.IsUniform(ncIn))
-                        return (null, 0.0, "Curve is already uniform.");
+                        return (null, 0.0, true, "Curve is already uniform.");
                 }
+
+                double bestFailedDev = double.MaxValue;
 
                 // 1. Fast path: In-place knot regularization when degree is already allowed and interior knots are simple
                 bool degreeAllowedForInPlace = activeDegrees == null || (!ncIn.IsRational && activeDegrees.Contains(ncIn.Degree));
@@ -93,10 +121,15 @@ namespace CADacombs.Core.Curves
 
                         if (condOk &&
                             UniformityChecker.IsUniform(ncDirect) &&
-                            Curve.GetDistancesBetweenCurves(crvIn, ncDirect, sampleTol, out double directDev, out _, out _, out _, out _, out _) &&
-                            directDev <= activeDevTol)
+                            Curve.GetDistancesBetweenCurves(crvIn, ncDirect, sampleTol, out double directDev, out _, out _, out _, out _, out _))
                         {
-                            return (ncDirect, directDev, $"Successfully made uniform at degree {ncDirect.Degree} (Dev: {directDev:E3}).");
+                            if (directDev <= activeDevTol)
+                            {
+                                return (ncDirect, directDev, false, $"Successfully made uniform at degree {ncDirect.Degree} (Dev: {directDev:E3}).");
+                            }
+
+                            if (trackFailureDev && directDev < bestFailedDev)
+                                bestFailedDev = directDev;
                         }
 
                         ncDirect.Dispose();
@@ -104,7 +137,13 @@ namespace CADacombs.Core.Curves
                 }
 
                 if (activeDegrees == null)
-                    return (null, 0.0, "Result exceeded allowed deviation or could not preserve end conditions.");
+                {
+                    double failDev = (trackFailureDev && bestFailedDev < double.MaxValue) ? bestFailedDev : 0.0;
+                    string failMsg = failDev > 0.0
+                        ? $"Result exceeded allowed deviation (Required: {failDev:E3})."
+                        : "Result exceeded allowed deviation or could not preserve end conditions.";
+                    return (null, failDev, false, failMsg);
+                }
 
                 // 2. Uniform B-spline Rebuild search across enabled target degrees (3..5)
                 bool wantTan = preserveEndTangents || preserveEndCurvatures;
@@ -138,17 +177,23 @@ namespace CADacombs.Core.Curves
 
                         if (endOk &&
                             UniformityChecker.IsUniform(rebuilt) &&
-                            Curve.GetDistancesBetweenCurves(crvIn, rebuilt, sampleTol, out double dev, out _, out _, out _, out _, out _) &&
-                            dev <= activeDevTol)
+                            Curve.GetDistancesBetweenCurves(crvIn, rebuilt, sampleTol, out double dev, out _, out _, out _, out _, out _))
                         {
-                            return (rebuilt, dev, $"Rebuilt uniform deg {deg} ({rebuilt.SpanCount} spans, Dev: {dev:E3}).");
+                            if (dev <= activeDevTol)
+                            {
+                                return (rebuilt, dev, false, $"Rebuilt uniform deg {deg} ({rebuilt.SpanCount} spans, Dev: {dev:E3}).");
+                            }
+
+                            if (trackFailureDev && dev < bestFailedDev)
+                                bestFailedDev = dev;
                         }
 
                         rebuilt.Dispose();
                     }
                 }
 
-                return (null, 0.0, "No uniform curve within target degrees (3-5) met the deviation tolerance.");
+                double outFailDev = (trackFailureDev && bestFailedDev < double.MaxValue) ? bestFailedDev : 0.0;
+                return (null, outFailDev, false, "No uniform curve within target degrees (3-5) met the deviation tolerance.");
             }
             finally
             {

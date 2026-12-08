@@ -22,104 +22,115 @@ namespace CADacombs.Commands.Modeling.Curves
 
         protected override Result RunCommand(RhinoDoc doc, RunMode mode)
         {
-            var go = new GetObject();
-            go.SetCommandPrompt("Select curves"); //[cite: 7]
-            go.GeometryFilter = ObjectType.Curve;
-
-            // Custom filter to skip existing ArcCurves[cite: 7]
-            go.SetCustomGeometryFilter((rhObj, geom, compIdx) =>
+            using (var go = new GetObject())
             {
-                if (geom is BrepEdge edge)
-                    return !(edge.DuplicateCurve() is ArcCurve); //[cite: 7]
-                return !(geom is ArcCurve); //[cite: 7]
-            });
+                go.SetCommandPrompt("Select curves to convert to Arc");
+                go.GeometryFilter = ObjectType.Curve;
 
-            go.AlreadySelectedObjectSelect = true; //[cite: 7]
-            go.DeselectAllBeforePostSelect = false; //[cite: 7]
-            go.EnableClearObjectsOnEntry(false); //[cite: 7]
-            go.EnableUnselectObjectsOnExit(false); //[cite: 7]
-            go.AcceptNumber(true, true); //[cite: 7]
-
-            while (true)
-            {
-                go.ClearCommandOptions(); //[cite: 7]
-
-                var optTolByRatio = new OptionToggle(ConvertToArcOptions.TolByRatio, "No", "Yes"); //[cite: 7]
-                var optTolRatio = new OptionDouble(ConvertToArcOptions.TolRatio, true, 1.0); //[cite: 7]
-                var optDevTol = new OptionDouble(ConvertToArcOptions.DevTol); //[cite: 7]
-                var optTanTol = new OptionDouble(ConvertToArcOptions.TanTol); //[cite: 7]
-                var optMinLen = new OptionDouble(ConvertToArcOptions.MinNewCrvLen, true, 0.0); //[cite: 7]
-                var optMaxRad = new OptionDouble(ConvertToArcOptions.MaxRadius, true, doc.ModelAbsoluteTolerance); //[cite: 7]
-                var optReplace = new OptionToggle(ConvertToArcOptions.Replace, "No", "Yes"); //[cite: 7]
-                var optEcho = new OptionToggle(ConvertToArcOptions.Echo, "No", "Yes"); //[cite: 7]
-                var optDebug = new OptionToggle(ConvertToArcOptions.Debug, "No", "Yes"); //[cite: 7]
-
-                int idxTolByRatio = go.AddOptionToggle("TolByRatio", ref optTolByRatio); //[cite: 7]
-                
-                int idxTolRatio = 0;
-                int idxDevTol = 0;
-                int idxRh0 = 0, idx1eN9 = 0, idx1eN6 = 0, idxDeci = 0, idxModelTol = 0, idxDeca = 0;
-
-                if (ConvertToArcOptions.TolByRatio) //[cite: 7]
+                // Custom filter to skip existing ArcCurves
+                go.SetCustomGeometryFilter((rhObj, geom, compIdx) =>
                 {
-                    idxTolRatio = go.AddOptionDouble("Ratio", ref optTolRatio); //[cite: 7]
-                }
-                else
+                    if (geom is BrepEdge edge)
+                    {
+                        using (var dup = edge.DuplicateCurve())
+                            return !(dup is ArcCurve);
+                    }
+                    return !(geom is ArcCurve);
+                });
+
+                go.EnablePreSelect(true, true);
+                go.AlreadySelectedObjectSelect = true;
+                go.DeselectAllBeforePostSelect = false;
+                go.EnableClearObjectsOnEntry(false);
+                go.EnableUnselectObjectsOnExit(false);
+                go.AcceptNumber(true, true);
+
+                while (true)
                 {
-                    idxDevTol = go.AddOptionDouble("DevTol", ref optDevTol); //[cite: 7]
-                    idxRh0 = go.AddOption("Rh0"); //[cite: 7]
-                    idx1eN9 = go.AddOption("1eN9"); //[cite: 7]
-                    idx1eN6 = go.AddOption("1eN6"); //[cite: 7]
-                    idxDeci = go.AddOption("Deci"); //[cite: 7]
-                    idxModelTol = go.AddOption("ModelTol"); //[cite: 7]
-                    idxDeca = go.AddOption("Deca"); //[cite: 7]
-                }
+                    go.ClearCommandOptions();
 
-                int idxTanTol = go.AddOptionDouble("TanTol", ref optTanTol); //[cite: 7]
-                int idxMinLen = go.AddOptionDouble("MinArcLength", ref optMinLen); //[cite: 7]
-                int idxMaxRad = go.AddOptionDouble("MaxRadius", ref optMaxRad); //[cite: 7]
-                int idxReplace = go.AddOptionToggle("Replace", ref optReplace); //[cite: 7]
-                int idxEcho = go.AddOptionToggle("Echo", ref optEcho); //[cite: 7]
-                int idxDebug = go.AddOptionToggle("Debug", ref optDebug); //[cite: 7]
+                    var optTolByRatio = new OptionToggle(ConvertToArcOptions.TolByRatio, "No", "Yes");
+                    var optTolRatio = new OptionDouble(ConvertToArcOptions.TolRatio, true, 1.0);
+                    var optDevTol = new OptionDouble(ConvertToArcOptions.DevTol, true, 0.0);
+                    var optTanTol = new OptionDouble(ConvertToArcOptions.TanTol, true, 0.0);
+                    var optMinLen = new OptionDouble(ConvertToArcOptions.MinNewCrvLen, true, 0.0);
+                    var optMinArcBulge = new OptionDouble(ConvertToArcOptions.MinArcBulge, true, 0.0);
+                    var optPolycurveMode = new OptionToggle(ConvertToArcOptions.PolycurveModeSegments, "Whole", "Segments");
+                    var optDeleteInput = new OptionToggle(ConvertToArcOptions.DeleteInput, "No", "Yes");
+                    var optEcho = new OptionToggle(ConvertToArcOptions.Echo, "No", "Yes");
 
-                GetResult res = go.GetMultiple(1, 0); //[cite: 7]
+                    int idxTolByRatio = go.AddOptionToggle("TolByRatio", ref optTolByRatio);
 
-                if (res == GetResult.Cancel)
-                    return Result.Cancel;
+                    int idxTolRatio = 0;
+                    int idxDevTol = 0;
+                    int idxDevTolPresets = 0;
 
-                if (res == GetResult.Object) //[cite: 7]
-                {
-                    ObjRef[] objRefs = go.Objects();
-                    go.Dispose();
-                    return ConvertToArcLogic.Execute(doc, objRefs);
-                }
+                    if (ConvertToArcOptions.TolByRatio)
+                    {
+                        idxTolRatio = go.AddOptionDouble("Ratio", ref optTolRatio);
+                    }
+                    else
+                    {
+                        idxDevTol = go.AddOptionDouble("DevTol", ref optDevTol);
+                        idxDevTolPresets = go.AddOption("DevTolPresets");
+                    }
 
-                if (res == GetResult.Number) //[cite: 7]
-                {
-                    double num = go.Number();
-                    if (num >= 0.0)
-                        ConvertToArcOptions.DevTol = num;
-                    continue;
-                }
+                    int idxTanTol = go.AddOptionDouble("TanTol", ref optTanTol);
+                    int idxMinLen = go.AddOptionDouble("MinArcLength", ref optMinLen);
+                    int idxMinArcBulge = go.AddOptionDouble("MinArcBulge", ref optMinArcBulge);
+                    int idxPolycurveMode = go.AddOptionToggle("PolycurveMode", ref optPolycurveMode);
+                    int idxDeleteInput = go.AddOptionToggle("DeleteInput", ref optDeleteInput);
+                    int idxEcho = go.AddOptionToggle("Echo", ref optEcho);
 
-                if (res == GetResult.Option)
-                {
-                    var e = go.Option();
-                    if (e.Index == idxTolByRatio) ConvertToArcOptions.TolByRatio = optTolByRatio.CurrentValue;
-                    else if (e.Index == idxTolRatio) ConvertToArcOptions.TolRatio = optTolRatio.CurrentValue;
-                    else if (e.Index == idxDevTol) ConvertToArcOptions.DevTol = optDevTol.CurrentValue;
-                    else if (e.Index == idxRh0) ConvertToArcOptions.DevTol = RhinoMath.ZeroTolerance; //[cite: 7]
-                    else if (e.Index == idx1eN9) ConvertToArcOptions.DevTol = 1e-9; //[cite: 7]
-                    else if (e.Index == idx1eN6) ConvertToArcOptions.DevTol = 1e-6; //[cite: 7]
-                    else if (e.Index == idxDeci) ConvertToArcOptions.DevTol = 0.1 * doc.ModelAbsoluteTolerance; //[cite: 7]
-                    else if (e.Index == idxModelTol) ConvertToArcOptions.DevTol = doc.ModelAbsoluteTolerance; //[cite: 7]
-                    else if (e.Index == idxDeca) ConvertToArcOptions.DevTol = 10.0 * doc.ModelAbsoluteTolerance; //[cite: 7]
-                    else if (e.Index == idxTanTol) ConvertToArcOptions.TanTol = optTanTol.CurrentValue;
-                    else if (e.Index == idxMinLen) ConvertToArcOptions.MinNewCrvLen = optMinLen.CurrentValue;
-                    else if (e.Index == idxMaxRad) ConvertToArcOptions.MaxRadius = optMaxRad.CurrentValue;
-                    else if (e.Index == idxReplace) ConvertToArcOptions.Replace = optReplace.CurrentValue;
-                    else if (e.Index == idxEcho) ConvertToArcOptions.Echo = optEcho.CurrentValue;
-                    else if (e.Index == idxDebug) ConvertToArcOptions.Debug = optDebug.CurrentValue;
+                    GetResult res = go.GetMultiple(1, 0);
+
+                    if (res == GetResult.Cancel)
+                        return Result.Cancel;
+
+                    if (res == GetResult.Object)
+                    {
+                        ObjRef[] objRefs = go.Objects();
+                        return ConvertToArcLogic.Execute(doc, objRefs);
+                    }
+
+                    if (res == GetResult.Number)
+                    {
+                        double num = go.Number();
+                        if (ConvertToArcOptions.TolByRatio)
+                        {
+                            if (num >= 1.0)
+                                ConvertToArcOptions.TolRatio = num;
+                            else
+                                RhinoApp.WriteLine("Ratio tolerance must be >= 1.0.");
+                        }
+                        else
+                        {
+                            if (num >= 0.0)
+                                ConvertToArcOptions.DevTol = num;
+                            else
+                                RhinoApp.WriteLine("Deviation tolerance must be >= 0.");
+                        }
+                        continue;
+                    }
+
+                    if (res == GetResult.Option)
+                    {
+                        var e = go.Option();
+                        if (e.Index == idxTolByRatio) ConvertToArcOptions.TolByRatio = optTolByRatio.CurrentValue;
+                        else if (e.Index == idxTolRatio) ConvertToArcOptions.TolRatio = optTolRatio.CurrentValue;
+                        else if (e.Index == idxDevTol) ConvertToArcOptions.DevTol = optDevTol.CurrentValue;
+                        else if (e.Index == idxDevTolPresets)
+                        {
+                            if (CurveConvertUtils.RunDevTolPresetsMenu(doc, out double presetTol))
+                                ConvertToArcOptions.DevTol = presetTol;
+                        }
+                        else if (e.Index == idxTanTol) ConvertToArcOptions.TanTol = optTanTol.CurrentValue;
+                        else if (e.Index == idxMinLen) ConvertToArcOptions.MinNewCrvLen = optMinLen.CurrentValue;
+                        else if (e.Index == idxMinArcBulge) ConvertToArcOptions.MinArcBulge = optMinArcBulge.CurrentValue;
+                        else if (e.Index == idxPolycurveMode) ConvertToArcOptions.PolycurveModeSegments = optPolycurveMode.CurrentValue;
+                        else if (e.Index == idxDeleteInput) ConvertToArcOptions.DeleteInput = optDeleteInput.CurrentValue;
+                        else if (e.Index == idxEcho) ConvertToArcOptions.Echo = optEcho.CurrentValue;
+                    }
                 }
             }
         }

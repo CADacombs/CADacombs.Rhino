@@ -1,11 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Rhino;
 using Rhino.Commands;
 using Rhino.DocObjects;
 using Rhino.Geometry;
+using Rhino.Input;
 using Rhino.Input.Custom;
 using CADacombs.Core.Curves;
+using CADacombs.Core.Reporting;
 
 namespace CADacombs.Commands.Modeling.Curves
 {
@@ -13,16 +16,17 @@ namespace CADacombs.Commands.Modeling.Curves
     {
         public ConvertToBezierCommand() { Instance = this; }
         public static ConvertToBezierCommand Instance { get; private set; }
-        
+
         public override string EnglishName => "ccConvertCrvToBezier";
 
         // Sticky Options
         private KnotRemovalUtils.PreserveEndType _preserveEnds = KnotRemovalUtils.PreserveEndType.Tangency;
         private bool _limitDev = true;
-        private double _devTol = -1.0; 
+        private double _devTol = -1.0;
         private string _targetDegreesString = "235";
         private bool _convertToNonrational = true;
-        
+        private bool _polycurveModeSegments = true;
+
         // Include Options (ordered to match filter evaluation)
         private bool _includeLines = false;
         private bool _includeArcs = false;
@@ -37,97 +41,204 @@ namespace CADacombs.Commands.Modeling.Curves
         {
             if (_devTol < 0) _devTol = 0.1 * doc.ModelAbsoluteTolerance;
 
-            var go = new GetObject();
-            go.SetCommandPrompt("Select curves to convert to Bezier");
-            go.GeometryFilter = ObjectType.Curve;
-            go.GroupSelect = true;
-            go.SubObjectSelect = false;
-            go.EnableClearObjectsOnEntry(false);
-            go.EnableUnselectObjectsOnExit(false);
-
-            string[] preserveEndNames = new[] { "Position", "Tangency", "Curvature" };
-            OptionToggle optLimitDev = new OptionToggle(_limitDev, "No", "Yes");
-            OptionDouble optDevTol = new OptionDouble(_devTol);
-            OptionToggle optNonrational = new OptionToggle(_convertToNonrational, "No", "Yes");
-            OptionToggle optDelete = new OptionToggle(_deleteInput, "No", "Yes");
-            OptionToggle optDebug = new OptionToggle(_debug, "No", "Yes");
-
-            while (true)
+            ObjRef[] objRefs;
+            using (var go = new GetObject())
             {
-                go.ClearCommandOptions();
-                
-                int idxPreserve = go.AddOptionList("PreserveEnds", preserveEndNames, (int)_preserveEnds);
-                int idxLimit = go.AddOptionToggle("LimitDev", ref optLimitDev);
-                
-                int idxTol = -1;
-                if (_limitDev) idxTol = go.AddOptionDouble("DevTol", ref optDevTol);
-                
-                int idxTarget = go.AddOption("TargetDegrees", _targetDegreesString); 
-                int idxNonrational = go.AddOptionToggle("ConvertToNonrational", ref optNonrational);
-                int idxInclude = go.AddOption("IncludeSettings");
-                int idxDelete = go.AddOptionToggle("DeleteInput", ref optDelete);
-                int idxDebug = go.AddOptionToggle("Debug", ref optDebug);
+                go.SetCommandPrompt("Select curves to convert to Bezier");
+                go.GeometryFilter = ObjectType.Curve;
+                go.GroupSelect = true;
+                go.SubObjectSelect = false;
+                go.EnablePreSelect(true, true);
+                go.EnableClearObjectsOnEntry(false);
+                go.EnableUnselectObjectsOnExit(false);
+                go.AcceptNumber(true, true);
 
-                var res = go.GetMultiple(1, 0);
+                string[] preserveEndNames = new[] { "Position", "Tangency", "Curvature" };
+                OptionToggle optLimitDev = new OptionToggle(_limitDev, "No", "Yes");
+                OptionDouble optDevTol = new OptionDouble(_devTol, true, 0.0);
+                OptionToggle optNonrational = new OptionToggle(_convertToNonrational, "No", "Yes");
+                OptionToggle optPolycurveMode = new OptionToggle(_polycurveModeSegments, "Whole", "Segments");
+                OptionToggle optDelete = new OptionToggle(_deleteInput, "No", "Yes");
+                OptionToggle optDebug = new OptionToggle(_debug, "No", "Yes");
 
-                if (res == Rhino.Input.GetResult.Cancel) return Result.Cancel;
-                if (res == Rhino.Input.GetResult.Object) break;
-
-                if (res == Rhino.Input.GetResult.Option)
+                while (true)
                 {
-                    var opt = go.Option();
-                    if (opt.Index == idxPreserve)
-                    {
-                        _preserveEnds = (KnotRemovalUtils.PreserveEndType)opt.CurrentListOptionIndex;
-                        if (_preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature)
-                        {
-                            var filtered = ConvertToBezierLogic.ParseDegreesString(_targetDegreesString, 5);
-                            _targetDegreesString = filtered.Count > 0 ? string.Join("", filtered) : "5";
-                        }
-                    }
-                    else if (opt.Index == idxLimit) _limitDev = optLimitDev.CurrentValue;
-                    else if (opt.Index == idxTol) _devTol = optDevTol.CurrentValue;
-                    else if (opt.Index == idxNonrational) _convertToNonrational = optNonrational.CurrentValue;
-                    else if (opt.Index == idxDelete) _deleteInput = optDelete.CurrentValue;
-                    else if (opt.Index == idxDebug) _debug = optDebug.CurrentValue;
-                    else if (opt.Index == idxInclude) 
-                    {
-                        RunIncludeSettingsMenu();
-                    }
-                    else if (opt.Index == idxTarget)
-                    {
-                        int minDeg = _preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature ? 5 : 2;
-                        string prompt = minDeg == 4
-                            ? "Enter target degrees >= 5 (e.g., 57)"
-                            : "Enter target degrees (e.g., 235)";
+                    go.ClearCommandOptions();
 
-                        string inputStr = _targetDegreesString;
-                        var strRes = Rhino.Input.RhinoGet.GetString(prompt, true, ref inputStr);
-                        if (strRes == Result.Success && !string.IsNullOrWhiteSpace(inputStr))
+                    int idxPreserve = go.AddOptionList("PreserveEnds", preserveEndNames, (int)_preserveEnds);
+                    int idxLimit = go.AddOptionToggle("LimitDev", ref optLimitDev);
+
+                    int idxTol = -1;
+                    int idxPresets = -1;
+                    if (_limitDev)
+                    {
+                        idxTol = go.AddOptionDouble("DevTol", ref optDevTol);
+                        idxPresets = go.AddOption("DevTolPresets");
+                    }
+
+                    int idxTarget = go.AddOption("TargetDegrees", _targetDegreesString);
+                    int idxNonrational = go.AddOptionToggle("ConvertToNonrational", ref optNonrational);
+                    int idxPolycurveMode = go.AddOptionToggle("PolycurveMode", ref optPolycurveMode);
+                    int idxInclude = go.AddOption("ObjectFilter");
+                    int idxDelete = go.AddOptionToggle("DeleteInput", ref optDelete);
+                    int idxDebug = go.AddOptionToggle("Debug", ref optDebug);
+
+                    var res = go.GetMultiple(1, 0);
+
+                    if (res == GetResult.Cancel) return Result.Cancel;
+                    if (res == GetResult.Object)
+                    {
+                        objRefs = go.Objects();
+                        break;
+                    }
+
+                    if (res == GetResult.Number)
+                    {
+                        double num = go.Number();
+                        if (num >= 0.0)
                         {
-                            var cleanedList = ConvertToBezierLogic.ParseDegreesString(inputStr, minDeg);
-                            if (cleanedList.Count > 0)
-                                _targetDegreesString = string.Join("", cleanedList);
-                            else if (minDeg == 5)
-                                RhinoApp.WriteLine("Degrees below 5 are not allowed when PreserveEnds is set to Curvature.");
+                            _limitDev = true;
+                            optLimitDev.CurrentValue = true;
+                            _devTol = num;
+                            optDevTol.CurrentValue = num;
+                        }
+                        else
+                        {
+                            RhinoApp.WriteLine("Deviation tolerance must be >= 0.");
+                        }
+                        continue;
+                    }
+
+                    if (res == GetResult.Option)
+                    {
+                        var opt = go.Option();
+                        if (opt.Index == idxPreserve)
+                        {
+                            _preserveEnds = (KnotRemovalUtils.PreserveEndType)opt.CurrentListOptionIndex;
+                            if (_preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature)
+                            {
+                                var filtered = ConvertToBezierLogic.ParseDegreesString(_targetDegreesString, 5);
+                                _targetDegreesString = filtered.Count > 0 ? string.Join("", filtered) : "5";
+                            }
+                        }
+                        else if (opt.Index == idxLimit) _limitDev = optLimitDev.CurrentValue;
+                        else if (opt.Index == idxTol) _devTol = optDevTol.CurrentValue;
+                        else if (opt.Index == idxPresets)
+                        {
+                            if (CurveConvertUtils.RunDevTolPresetsMenu(doc, out double presetTol))
+                            {
+                                _devTol = presetTol;
+                                optDevTol.CurrentValue = presetTol;
+                            }
+                        }
+                        else if (opt.Index == idxNonrational) _convertToNonrational = optNonrational.CurrentValue;
+                        else if (opt.Index == idxPolycurveMode) _polycurveModeSegments = optPolycurveMode.CurrentValue;
+                        else if (opt.Index == idxDelete) _deleteInput = optDelete.CurrentValue;
+                        else if (opt.Index == idxDebug) _debug = optDebug.CurrentValue;
+                        else if (opt.Index == idxInclude)
+                        {
+                            RunObjectFilterMenu();
+                        }
+                        else if (opt.Index == idxTarget)
+                        {
+                            int minDeg = _preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature ? 5 : 2;
+                            string prompt = minDeg == 5
+                                ? "Enter target degrees >= 5 (e.g., 57)"
+                                : "Enter target degrees (e.g., 235)";
+
+                            string inputStr = _targetDegreesString;
+                            var strRes = RhinoGet.GetString(prompt, true, ref inputStr);
+                            if (strRes == Result.Success && !string.IsNullOrWhiteSpace(inputStr))
+                            {
+                                var cleanedList = ConvertToBezierLogic.ParseDegreesString(inputStr, minDeg);
+                                if (cleanedList.Count > 0)
+                                    _targetDegreesString = string.Join("", cleanedList);
+                                else if (minDeg == 5)
+                                    RhinoApp.WriteLine("Degrees below 5 are not allowed when PreserveEnds is set to Curvature.");
+                            }
                         }
                     }
                 }
             }
 
             int processedCount = 0;
+            int convertedPolySegCount = 0;
             List<Guid> newObjectIds = new List<Guid>();
+            List<double> successDevs = new List<double>();
+            List<double> failedDevs = new List<double>();
+
             int activeMinDeg = _preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature ? 5 : 2;
             List<int> targets = ConvertToBezierLogic.ParseDegreesString(_targetDegreesString, activeMinDeg);
 
             if (targets.Count == 0) return Result.Cancel;
 
-            foreach (var objRef in go.Objects())
+            foreach (var objRef in objRefs)
             {
                 Curve crv = objRef.Curve();
                 if (crv == null) continue;
 
-                var result = ConvertToBezierLogic.TryConvert(
+                if (_polycurveModeSegments && crv is PolyCurve pc)
+                {
+                    var leafSegs = CurveConvertUtils.CollectUnnestedSegments(pc);
+                    var outSegs = new List<Curve>(leafSegs.Count);
+                    var segSuccessDevs = new List<double>();
+                    int segConverted = 0;
+
+                    try
+                    {
+                        for (int s = 0; s < leafSegs.Count; s++)
+                        {
+                            Curve seg = leafSegs[s];
+                            leafSegs[s] = null;
+
+                            var segResult = ConvertToBezierLogic.TryConvertDetailed(
+                                seg, targets, _limitDev, _devTol, _preserveEnds, _convertToNonrational,
+                                _includeLines, _includeArcs, _includeOtherConical, _includeRational, _includeBeziers, _debug);
+
+                            if (_debug && !string.IsNullOrEmpty(segResult.Log))
+                            {
+                                RhinoApp.WriteLine($"--- Debug Log for Curve {objRef.ObjectId} Segment {s + 1} ---");
+                                RhinoApp.WriteLine(segResult.Log);
+                            }
+
+                            if (segResult.Bezier != null)
+                            {
+                                outSegs.Add(segResult.Bezier);
+                                seg.Dispose();
+                                segSuccessDevs.Add(segResult.Deviation);
+                                segConverted++;
+                            }
+                            else
+                            {
+                                outSegs.Add(seg);
+                                if (!segResult.WasSkipped && segResult.Deviation > 0.0)
+                                    failedDevs.Add(segResult.Deviation);
+                            }
+                        }
+
+                        if (segConverted == 0)
+                            continue;
+
+                        using (PolyCurve outPoly = CurveConvertUtils.BuildFlatPolyCurve(outSegs))
+                        {
+                            if (outPoly != null && CommitCurve(doc, objRef, outPoly, newObjectIds))
+                            {
+                                processedCount++;
+                                convertedPolySegCount += segConverted;
+                                successDevs.AddRange(segSuccessDevs);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        CurveConvertUtils.DisposeAll(leafSegs);
+                        CurveConvertUtils.DisposeAll(outSegs);
+                    }
+
+                    continue;
+                }
+
+                var result = ConvertToBezierLogic.TryConvertDetailed(
                     crv, targets, _limitDev, _devTol, _preserveEnds, _convertToNonrational,
                     _includeLines, _includeArcs, _includeOtherConical, _includeRational, _includeBeziers, _debug);
 
@@ -139,25 +250,44 @@ namespace CADacombs.Commands.Modeling.Curves
 
                 if (result.Bezier != null)
                 {
-                    if (_deleteInput)
+                    try
                     {
-                        if (doc.Objects.Replace(objRef.ObjectId, result.Bezier)) processedCount++;
-                    }
-                    else
-                    {
-                        Guid id = doc.Objects.AddCurve(result.Bezier, objRef.Object().Attributes);
-                        if (id != Guid.Empty)
+                        if (CommitCurve(doc, objRef, result.Bezier, newObjectIds))
                         {
-                            newObjectIds.Add(id);
                             processedCount++;
+                            successDevs.Add(result.Deviation);
                         }
                     }
+                    finally
+                    {
+                        result.Bezier.Dispose();
+                    }
+                }
+                else if (!result.WasSkipped && result.Deviation > 0.0)
+                {
+                    failedDevs.Add(result.Deviation);
                 }
             }
 
-            RhinoApp.WriteLine(processedCount > 0 
-                ? $"Successfully converted {processedCount} curve(s) to Bezier." 
-                : "No curves could be converted to Bezier under the current constraints.");
+            int prec = doc.ModelDistanceDisplayPrecision;
+            if (processedCount > 0)
+            {
+                string segNote = convertedPolySegCount > 0 ? $" ({convertedPolySegCount} polycurve segment(s) converted)" : string.Empty;
+                RhinoApp.WriteLine($"Successfully converted {processedCount} curve(s) to Bezier{segNote}.");
+                if (successDevs.Count == 1)
+                    RhinoApp.WriteLine($"Max deviation: {FormatUtils.FormatForReport(successDevs[0], prec)}");
+                else if (successDevs.Count > 1)
+                    RhinoApp.WriteLine($"Max deviations: {FormatUtils.FormatForReport(successDevs.Min(), prec)} to {FormatUtils.FormatForReport(successDevs.Max(), prec)}");
+            }
+            else
+            {
+                RhinoApp.WriteLine("No curves could be converted to Bezier under the current constraints.");
+            }
+
+            if (failedDevs.Count == 1)
+                RhinoApp.WriteLine($"Deviation needed to convert: {FormatUtils.FormatForReport(failedDevs[0], prec)}");
+            else if (failedDevs.Count > 1)
+                RhinoApp.WriteLine($"[{failedDevs.Count}] Deviations needed to convert: {FormatUtils.FormatForReport(failedDevs.Min(), prec)} to {FormatUtils.FormatForReport(failedDevs.Max(), prec)}");
 
             if (!_deleteInput && newObjectIds.Count > 0)
             {
@@ -169,38 +299,58 @@ namespace CADacombs.Commands.Modeling.Curves
             return Result.Success;
         }
 
-        private void RunIncludeSettingsMenu()
+        private bool CommitCurve(RhinoDoc doc, ObjRef objRef, Curve curveToCommit, List<Guid> newObjectIds)
         {
-            var go = new GetOption();
-            go.SetCommandPrompt("Included objects to convert");
-            go.AcceptNothing(true); 
-
-            OptionToggle optLines = new OptionToggle(_includeLines, "No", "Yes");
-            OptionToggle optArcs = new OptionToggle(_includeArcs, "No", "Yes");
-            OptionToggle optConic = new OptionToggle(_includeOtherConical, "No", "Yes");
-            OptionToggle optRational = new OptionToggle(_includeRational, "No", "Yes");
-            OptionToggle optBez = new OptionToggle(_includeBeziers, "No", "Yes");
-
-            while (true)
+            if (_deleteInput)
             {
-                go.ClearCommandOptions();
-                int idxLines = go.AddOptionToggle("Lines", ref optLines);
-                int idxArcs = go.AddOptionToggle("Arcs", ref optArcs);
-                int idxConic = go.AddOptionToggle("OtherConical", ref optConic);
-                int idxRational = go.AddOptionToggle("Rational", ref optRational);
-                int idxBez = go.AddOptionToggle("Beziers", ref optBez);
-
-                var res = go.Get();
-                if (res == Rhino.Input.GetResult.Cancel || res == Rhino.Input.GetResult.Nothing) break; 
-
-                if (res == Rhino.Input.GetResult.Option)
+                return doc.Objects.Replace(objRef.ObjectId, curveToCommit);
+            }
+            else
+            {
+                Guid id = doc.Objects.AddCurve(curveToCommit, objRef.Object()?.Attributes);
+                if (id != Guid.Empty)
                 {
-                    var opt = go.Option();
-                    if (opt.Index == idxLines) _includeLines = optLines.CurrentValue;
-                    else if (opt.Index == idxArcs) _includeArcs = optArcs.CurrentValue;
-                    else if (opt.Index == idxConic) _includeOtherConical = optConic.CurrentValue;
-                    else if (opt.Index == idxRational) _includeRational = optRational.CurrentValue;
-                    else if (opt.Index == idxBez) _includeBeziers = optBez.CurrentValue;
+                    newObjectIds.Add(id);
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        private void RunObjectFilterMenu()
+        {
+            using (var go = new GetOption())
+            {
+                go.SetCommandPrompt("Included objects to convert");
+                go.AcceptNothing(true);
+
+                OptionToggle optLines = new OptionToggle(_includeLines, "No", "Yes");
+                OptionToggle optArcs = new OptionToggle(_includeArcs, "No", "Yes");
+                OptionToggle optConic = new OptionToggle(_includeOtherConical, "No", "Yes");
+                OptionToggle optRational = new OptionToggle(_includeRational, "No", "Yes");
+                OptionToggle optBez = new OptionToggle(_includeBeziers, "No", "Yes");
+
+                while (true)
+                {
+                    go.ClearCommandOptions();
+                    int idxLines = go.AddOptionToggle("Lines", ref optLines);
+                    int idxArcs = go.AddOptionToggle("Arcs", ref optArcs);
+                    int idxConic = go.AddOptionToggle("OtherConical", ref optConic);
+                    int idxRational = go.AddOptionToggle("Rational", ref optRational);
+                    int idxBez = go.AddOptionToggle("Beziers", ref optBez);
+
+                    var res = go.Get();
+                    if (res == GetResult.Cancel || res == GetResult.Nothing) break;
+
+                    if (res == GetResult.Option)
+                    {
+                        var opt = go.Option();
+                        if (opt.Index == idxLines) _includeLines = optLines.CurrentValue;
+                        else if (opt.Index == idxArcs) _includeArcs = optArcs.CurrentValue;
+                        else if (opt.Index == idxConic) _includeOtherConical = optConic.CurrentValue;
+                        else if (opt.Index == idxRational) _includeRational = optRational.CurrentValue;
+                        else if (opt.Index == idxBez) _includeBeziers = optBez.CurrentValue;
+                    }
                 }
             }
         }

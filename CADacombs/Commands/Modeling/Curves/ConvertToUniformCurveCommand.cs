@@ -1,11 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Rhino;
 using Rhino.Commands;
 using Rhino.DocObjects;
 using Rhino.Geometry;
+using Rhino.Input;
 using Rhino.Input.Custom;
 using CADacombs.Core.Curves;
+using CADacombs.Core.Reporting;
 
 namespace CADacombs.Commands.Modeling.Curves
 {
@@ -13,19 +16,18 @@ namespace CADacombs.Commands.Modeling.Curves
     {
         public ConvertToUniformCurveCommand() { Instance = this; }
         public static ConvertToUniformCurveCommand Instance { get; private set; }
-        
+
         public override string EnglishName => "ccConvertCrvToUniform";
 
         // Sticky Options
+        private KnotRemovalUtils.PreserveEndType _preserveEnds = KnotRemovalUtils.PreserveEndType.Curvature;
         private bool _limitDev = true;
-        private double _devTol = -1.0; 
-        private bool _preserveEndTangents = true;
-        private bool _preserveEndCurvatures = true;
-        
-        // Include Options (Inverted from original Exclude logic)
-        private bool _includeLines = false; 
-        private bool _includeArcs = false; 
-        private bool _includePolyCurves = false;
+        private double _devTol = -1.0;
+
+        // Object Filter Options
+        private bool _includeLines = false;
+        private bool _includeArcs = false;
+        private bool _includePolycurveSegs = true;
 
         private bool _deleteInput = true;
         private bool _debug = false;
@@ -34,94 +36,182 @@ namespace CADacombs.Commands.Modeling.Curves
         {
             if (_devTol < 0) _devTol = 0.1 * doc.ModelAbsoluteTolerance;
 
-            var go = new GetObject();
-            go.SetCommandPrompt("Select curves to make uniform");
-            go.GeometryFilter = ObjectType.Curve;
-            go.GroupSelect = true;
-            go.SubObjectSelect = false;
-            go.EnableClearObjectsOnEntry(false);
-            go.EnableUnselectObjectsOnExit(false);
-
-            OptionToggle optLimitDev = new OptionToggle(_limitDev, "No", "Yes");
-            OptionDouble optDevTol = new OptionDouble(_devTol);
-            OptionToggle optPreserveTan = new OptionToggle(_preserveEndTangents, "No", "Yes");
-            OptionToggle optPreserveCurv = new OptionToggle(_preserveEndCurvatures, "No", "Yes");
-            OptionToggle optDelete = new OptionToggle(_deleteInput, "No", "Yes");
-            OptionToggle optDebug = new OptionToggle(_debug, "No", "Yes");
-
-            while (true)
+            ObjRef[] objRefs;
+            using (var go = new GetObject())
             {
-                go.ClearCommandOptions();
-                
-                int idxLimit = go.AddOptionToggle("LimitDev", ref optLimitDev);
-                
-                int idxTol = -1;
-                if (_limitDev)
+                go.SetCommandPrompt("Select curves to make uniform");
+                go.GeometryFilter = ObjectType.Curve;
+                go.GroupSelect = true;
+                go.SubObjectSelect = false;
+                go.EnablePreSelect(true, true);
+                go.EnableClearObjectsOnEntry(false);
+                go.EnableUnselectObjectsOnExit(false);
+                go.AcceptNumber(true, true);
+
+                string[] preserveEndNames = new[] { "Position", "Tangency", "Curvature" };
+                OptionToggle optLimitDev = new OptionToggle(_limitDev, "No", "Yes");
+                OptionDouble optDevTol = new OptionDouble(_devTol, true, 0.0);
+                OptionToggle optDelete = new OptionToggle(_deleteInput, "No", "Yes");
+                OptionToggle optDebug = new OptionToggle(_debug, "No", "Yes");
+
+                while (true)
                 {
-                    idxTol = go.AddOptionDouble("DevTol", ref optDevTol);
-                }
-                
-                int idxPreserveTan = go.AddOptionToggle("PreserveEndTangents", ref optPreserveTan);
-                
-                int idxPreserveCurv = -1;
-                if (_preserveEndTangents)
-                {
-                    idxPreserveCurv = go.AddOptionToggle("PreserveEndCurvatures", ref optPreserveCurv);
-                }
+                    go.ClearCommandOptions();
 
-                int idxInclude = go.AddOption("ObjectFilter"); 
-                int idxDelete = go.AddOptionToggle("DeleteInput", ref optDelete);
-                int idxDebug = go.AddOptionToggle("Debug", ref optDebug);
+                    int idxPreserve = go.AddOptionList("PreserveEnds", preserveEndNames, (int)_preserveEnds);
+                    int idxLimit = go.AddOptionToggle("LimitDev", ref optLimitDev);
 
-                var res = go.GetMultiple(1, 0);
-
-                if (res == Rhino.Input.GetResult.Cancel) return Result.Cancel;
-                if (res == Rhino.Input.GetResult.Object) break;
-
-                if (res == Rhino.Input.GetResult.Option)
-                {
-                    var opt = go.Option();
-                    if (opt.Index == idxLimit) _limitDev = optLimitDev.CurrentValue;
-                    else if (opt.Index == idxTol) 
+                    int idxTol = -1;
+                    int idxPresets = -1;
+                    if (_limitDev)
                     {
-                        if (optDevTol.CurrentValue < 0.0)
+                        idxTol = go.AddOptionDouble("DevTol", ref optDevTol);
+                        idxPresets = go.AddOption("DevTolPresets");
+                    }
+
+                    int idxInclude = go.AddOption("ObjectFilter");
+                    int idxDelete = go.AddOptionToggle("DeleteInput", ref optDelete);
+                    int idxDebug = go.AddOptionToggle("Debug", ref optDebug);
+
+                    var res = go.GetMultiple(1, 0);
+
+                    if (res == GetResult.Cancel) return Result.Cancel;
+                    if (res == GetResult.Object)
+                    {
+                        objRefs = go.Objects();
+                        break;
+                    }
+
+                    if (res == GetResult.Number)
+                    {
+                        double num = go.Number();
+                        if (num >= 0.0)
                         {
-                            _devTol = 0.1 * doc.ModelAbsoluteTolerance;
-                            optDevTol.CurrentValue = _devTol; // Update UI fallback
+                            _limitDev = true;
+                            optLimitDev.CurrentValue = true;
+                            _devTol = num;
+                            optDevTol.CurrentValue = num;
                         }
                         else
                         {
-                            _devTol = optDevTol.CurrentValue;
+                            RhinoApp.WriteLine("Deviation tolerance must be >= 0.");
                         }
+                        continue;
                     }
-                    else if (opt.Index == idxPreserveTan)
+
+                    if (res == GetResult.Option)
                     {
-                        _preserveEndTangents = optPreserveTan.CurrentValue;
-                        if (!_preserveEndTangents) 
+                        var opt = go.Option();
+                        if (opt.Index == idxPreserve) _preserveEnds = (KnotRemovalUtils.PreserveEndType)opt.CurrentListOptionIndex;
+                        else if (opt.Index == idxLimit) _limitDev = optLimitDev.CurrentValue;
+                        else if (opt.Index == idxTol) _devTol = optDevTol.CurrentValue;
+                        else if (opt.Index == idxPresets)
                         {
-                            _preserveEndCurvatures = false;
-                            optPreserveCurv.CurrentValue = false;
+                            if (CurveConvertUtils.RunDevTolPresetsMenu(doc, out double presetTol))
+                            {
+                                _devTol = presetTol;
+                                optDevTol.CurrentValue = presetTol;
+                            }
                         }
-                    }
-                    else if (opt.Index == idxPreserveCurv) _preserveEndCurvatures = optPreserveCurv.CurrentValue;
-                    else if (opt.Index == idxDelete) _deleteInput = optDelete.CurrentValue;
-                    else if (opt.Index == idxDebug) _debug = optDebug.CurrentValue;
-                    else if (opt.Index == idxInclude) 
-                    {
-                        RunIncludeSettingsMenu();
+                        else if (opt.Index == idxDelete) _deleteInput = optDelete.CurrentValue;
+                        else if (opt.Index == idxDebug) _debug = optDebug.CurrentValue;
+                        else if (opt.Index == idxInclude)
+                        {
+                            RunObjectFilterMenu();
+                        }
                     }
                 }
             }
 
             int processedCount = 0;
+            int convertedPolySegCount = 0;
             List<Guid> newObjectIds = new List<Guid>();
+            List<double> successDevs = new List<double>();
+            List<double> failedDevs = new List<double>();
 
-            foreach (var objRef in go.Objects())
+            foreach (var objRef in objRefs)
             {
                 Curve crv = objRef.Curve();
                 if (crv == null) continue;
 
-                // 1. Inclusions (Strict Type Checking)
+                // 1. PolyCurve handling (segments only, controlled by ObjectFilter -> PolycurveSegs)
+                if (crv is PolyCurve pc)
+                {
+                    if (!_includePolycurveSegs)
+                    {
+                        if (_debug) RhinoApp.WriteLine($"Skipped curve {objRef.ObjectId}: PolycurveSegs is No.");
+                        continue;
+                    }
+
+                    var leafSegs = CurveConvertUtils.CollectUnnestedSegments(pc);
+                    var outSegs = new List<Curve>(leafSegs.Count);
+                    var segSuccessDevs = new List<double>();
+                    int segConverted = 0;
+
+                    try
+                    {
+                        for (int s = 0; s < leafSegs.Count; s++)
+                        {
+                            Curve seg = leafSegs[s];
+                            leafSegs[s] = null;
+
+                            if ((!_includeLines && seg is LineCurve) || (!_includeArcs && seg is ArcCurve))
+                            {
+                                if (_debug) RhinoApp.WriteLine($"Skipped curve {objRef.ObjectId} segment {s + 1}: filtered by ObjectFilter.");
+                                outSegs.Add(seg);
+                                continue;
+                            }
+
+                            var segResult = ConvertToUniformCurveLogic.TryMakeUniformDetailed(
+                                seg,
+                                _limitDev,
+                                _devTol,
+                                _preserveEnds);
+
+                            if (_debug && !string.IsNullOrEmpty(segResult.Log))
+                            {
+                                RhinoApp.WriteLine($"--- Debug Log for Curve {objRef.ObjectId} Segment {s + 1} ---");
+                                RhinoApp.WriteLine(segResult.Log);
+                            }
+
+                            if (segResult.UniformCurve != null)
+                            {
+                                outSegs.Add(segResult.UniformCurve);
+                                seg.Dispose();
+                                segSuccessDevs.Add(segResult.Deviation);
+                                segConverted++;
+                            }
+                            else
+                            {
+                                outSegs.Add(seg);
+                                if (!segResult.WasSkipped && segResult.Deviation > 0.0)
+                                    failedDevs.Add(segResult.Deviation);
+                            }
+                        }
+
+                        if (segConverted == 0)
+                            continue;
+
+                        using (PolyCurve outPoly = CurveConvertUtils.BuildFlatPolyCurve(outSegs))
+                        {
+                            if (outPoly != null && CommitCurve(doc, objRef, outPoly, newObjectIds))
+                            {
+                                processedCount++;
+                                convertedPolySegCount += segConverted;
+                                successDevs.AddRange(segSuccessDevs);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        CurveConvertUtils.DisposeAll(leafSegs);
+                        CurveConvertUtils.DisposeAll(outSegs);
+                    }
+
+                    continue;
+                }
+
+                // 2. Inclusions (Strict Type Checking)
                 if (!_includeLines && crv is LineCurve)
                 {
                     if (_debug) RhinoApp.WriteLine($"Skipped curve {objRef.ObjectId}: IncludeLines is No.");
@@ -132,19 +222,13 @@ namespace CADacombs.Commands.Modeling.Curves
                     if (_debug) RhinoApp.WriteLine($"Skipped curve {objRef.ObjectId}: IncludeArcs is No.");
                     continue;
                 }
-                if (!_includePolyCurves && crv is PolyCurve)
-                {
-                    if (_debug) RhinoApp.WriteLine($"Skipped curve {objRef.ObjectId}: IncludePolyCurves is No.");
-                    continue;
-                }
 
-                // 2. Core Solver
-                var result = ConvertToUniformCurveLogic.TryMakeUniform(
+                // 3. Core Solver
+                var result = ConvertToUniformCurveLogic.TryMakeUniformDetailed(
                     crv,
                     _limitDev,
                     _devTol,
-                    _preserveEndTangents,
-                    _preserveEndCurvatures);
+                    _preserveEnds);
 
                 if (_debug && !string.IsNullOrEmpty(result.Log))
                 {
@@ -152,29 +236,47 @@ namespace CADacombs.Commands.Modeling.Curves
                     RhinoApp.WriteLine(result.Log);
                 }
 
-                // 3. Document Action
+                // 4. Document Action
                 if (result.UniformCurve != null)
                 {
-                    if (_deleteInput)
+                    try
                     {
-                        if (doc.Objects.Replace(objRef.ObjectId, result.UniformCurve))
-                            processedCount++;
-                    }
-                    else
-                    {
-                        Guid id = doc.Objects.AddCurve(result.UniformCurve, objRef.Object().Attributes);
-                        if (id != Guid.Empty)
+                        if (CommitCurve(doc, objRef, result.UniformCurve, newObjectIds))
                         {
-                            newObjectIds.Add(id);
                             processedCount++;
+                            successDevs.Add(result.Deviation);
                         }
                     }
+                    finally
+                    {
+                        result.UniformCurve.Dispose();
+                    }
+                }
+                else if (!result.WasSkipped && result.Deviation > 0.0)
+                {
+                    failedDevs.Add(result.Deviation);
                 }
             }
 
-            RhinoApp.WriteLine(processedCount > 0 
-                ? $"Successfully made {processedCount} curve(s) uniform." 
-                : "No curves could be made uniform under the current constraints.");
+            int prec = doc.ModelDistanceDisplayPrecision;
+            if (processedCount > 0)
+            {
+                string segNote = convertedPolySegCount > 0 ? $" ({convertedPolySegCount} polycurve segment(s) converted)" : string.Empty;
+                RhinoApp.WriteLine($"Successfully made {processedCount} curve(s) uniform{segNote}.");
+                if (successDevs.Count == 1)
+                    RhinoApp.WriteLine($"Max deviation: {FormatUtils.FormatForReport(successDevs[0], prec)}");
+                else if (successDevs.Count > 1)
+                    RhinoApp.WriteLine($"Max deviations: {FormatUtils.FormatForReport(successDevs.Min(), prec)} to {FormatUtils.FormatForReport(successDevs.Max(), prec)}");
+            }
+            else
+            {
+                RhinoApp.WriteLine("No curves could be made uniform under the current constraints.");
+            }
+
+            if (failedDevs.Count == 1)
+                RhinoApp.WriteLine($"Deviation needed to convert: {FormatUtils.FormatForReport(failedDevs[0], prec)}");
+            else if (failedDevs.Count > 1)
+                RhinoApp.WriteLine($"[{failedDevs.Count}] Deviations needed to convert: {FormatUtils.FormatForReport(failedDevs.Min(), prec)} to {FormatUtils.FormatForReport(failedDevs.Max(), prec)}");
 
             if (!_deleteInput && newObjectIds.Count > 0)
             {
@@ -186,32 +288,52 @@ namespace CADacombs.Commands.Modeling.Curves
             return Result.Success;
         }
 
-        private void RunIncludeSettingsMenu()
+        private bool CommitCurve(RhinoDoc doc, ObjRef objRef, Curve curveToCommit, List<Guid> newObjectIds)
         {
-            var go = new GetOption();
-            go.SetCommandPrompt("Include these objects as input");
-            go.AcceptNothing(true); 
-
-            OptionToggle optLines = new OptionToggle(_includeLines, "No", "Yes");
-            OptionToggle optArcs = new OptionToggle(_includeArcs, "No", "Yes");
-            OptionToggle optPoly = new OptionToggle(_includePolyCurves, "No", "Yes");
-
-            while (true)
+            if (_deleteInput)
             {
-                go.ClearCommandOptions();
-                int idxLines = go.AddOptionToggle("Lines", ref optLines);
-                int idxArcs = go.AddOptionToggle("Arcs", ref optArcs);
-                int idxPoly = go.AddOptionToggle("PolyCurves", ref optPoly);
-
-                var res = go.Get();
-                if (res == Rhino.Input.GetResult.Cancel || res == Rhino.Input.GetResult.Nothing) break; 
-
-                if (res == Rhino.Input.GetResult.Option)
+                return doc.Objects.Replace(objRef.ObjectId, curveToCommit);
+            }
+            else
+            {
+                Guid id = doc.Objects.AddCurve(curveToCommit, objRef.Object()?.Attributes);
+                if (id != Guid.Empty)
                 {
-                    var opt = go.Option();
-                    if (opt.Index == idxLines) _includeLines = optLines.CurrentValue;
-                    else if (opt.Index == idxArcs) _includeArcs = optArcs.CurrentValue;
-                    else if (opt.Index == idxPoly) _includePolyCurves = optPoly.CurrentValue;
+                    newObjectIds.Add(id);
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        private void RunObjectFilterMenu()
+        {
+            using (var go = new GetOption())
+            {
+                go.SetCommandPrompt("Include these objects as input");
+                go.AcceptNothing(true);
+
+                OptionToggle optLines = new OptionToggle(_includeLines, "No", "Yes");
+                OptionToggle optArcs = new OptionToggle(_includeArcs, "No", "Yes");
+                OptionToggle optPolySegs = new OptionToggle(_includePolycurveSegs, "No", "Yes");
+
+                while (true)
+                {
+                    go.ClearCommandOptions();
+                    int idxLines = go.AddOptionToggle("Lines", ref optLines);
+                    int idxArcs = go.AddOptionToggle("Arcs", ref optArcs);
+                    int idxPolySegs = go.AddOptionToggle("PolycurveSegs", ref optPolySegs);
+
+                    var res = go.Get();
+                    if (res == GetResult.Cancel || res == GetResult.Nothing) break;
+
+                    if (res == GetResult.Option)
+                    {
+                        var opt = go.Option();
+                        if (opt.Index == idxLines) _includeLines = optLines.CurrentValue;
+                        else if (opt.Index == idxArcs) _includeArcs = optArcs.CurrentValue;
+                        else if (opt.Index == idxPolySegs) _includePolycurveSegs = optPolySegs.CurrentValue;
+                    }
                 }
             }
         }

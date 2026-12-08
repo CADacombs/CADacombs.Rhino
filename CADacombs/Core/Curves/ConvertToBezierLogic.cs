@@ -54,19 +54,46 @@ namespace CADacombs.Core.Curves
                         .ToList();
         }
 
+        // Backward-compatible 12-parameter entry point (used by SimplifyCrvLogic & regression suite)
         public static (NurbsCurve Bezier, double Deviation, string Log) TryConvert(
             Curve crvIn, List<int> targetDegrees, bool limitDev, double devTol,
             KnotRemovalUtils.PreserveEndType preserveEnds, bool convertToNonrational,
             bool includeLines, bool includeArcs, bool includeOtherConical,
             bool includeRational, bool includeBeziers, bool debug = false)
         {
+            var res = TryConvertCore(
+                crvIn, targetDegrees, limitDev, devTol, preserveEnds, convertToNonrational,
+                includeLines, includeArcs, includeOtherConical, includeRational, includeBeziers,
+                debug, trackBestFailureDev: false);
+            return (res.Bezier, res.Deviation, res.Log);
+        }
+
+        // Detailed entry point for ccConvertCrvToBezier (reports deviation needed on failure and skipped status)
+        public static (NurbsCurve Bezier, double Deviation, bool WasSkipped, string Log) TryConvertDetailed(
+            Curve crvIn, List<int> targetDegrees, bool limitDev, double devTol,
+            KnotRemovalUtils.PreserveEndType preserveEnds, bool convertToNonrational,
+            bool includeLines, bool includeArcs, bool includeOtherConical,
+            bool includeRational, bool includeBeziers, bool debug = false)
+        {
+            return TryConvertCore(
+                crvIn, targetDegrees, limitDev, devTol, preserveEnds, convertToNonrational,
+                includeLines, includeArcs, includeOtherConical, includeRational, includeBeziers,
+                debug, trackBestFailureDev: true);
+        }
+
+        private static (NurbsCurve Bezier, double Deviation, bool WasSkipped, string Log) TryConvertCore(
+            Curve crvIn, List<int> targetDegrees, bool limitDev, double devTol,
+            KnotRemovalUtils.PreserveEndType preserveEnds, bool convertToNonrational,
+            bool includeLines, bool includeArcs, bool includeOtherConical,
+            bool includeRational, bool includeBeziers, bool debug, bool trackBestFailureDev)
+        {
             if (crvIn == null || targetDegrees == null || targetDegrees.Count == 0)
-                return (null, 0.0, "Input is null or no target degrees provided.");
+                return (null, 0.0, true, "Input is null or no target degrees provided.");
 
             int minAllowedDeg = preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature ? 5 : 2;
             var activeTargets = targetDegrees.Where(d => d >= minAllowedDeg).ToList();
             if (activeTargets.Count == 0)
-                return (null, 0.0, $"No target degrees >= {minAllowedDeg} available for {preserveEnds}.");
+                return (null, 0.0, true, $"No target degrees >= {minAllowedDeg} available for {preserveEnds}.");
 
             StringBuilder log = new StringBuilder();
             Stopwatch sw = new Stopwatch();
@@ -79,6 +106,7 @@ namespace CADacombs.Core.Curves
 
             double activeDevTol = limitDev ? devTol : double.MaxValue;
             double distTol = Math.Max(1e-7, Math.Min(0.1 * activeDevTol, 0.1 * docTol));
+            double bestFailedDev = double.MaxValue;
 
             NurbsCurve ncIn = null;
             bool ownsNcIn = false;
@@ -88,36 +116,36 @@ namespace CADacombs.Core.Curves
                 // Mutually exclusive classification: once matched, either skip or proceed to conversion.
                 if (crvIn is LineCurve || crvIn.IsLinear())
                 {
-                    if (!includeLines) return (null, 0.0, "Skipped linear curve.");
+                    if (!includeLines) return (null, 0.0, true, "Skipped linear curve.");
                 }
                 else if (crvIn is ArcCurve || crvIn.IsArc())
                 {
-                    if (!includeArcs) return (null, 0.0, "Skipped arc curve.");
+                    if (!includeArcs) return (null, 0.0, true, "Skipped arc curve.");
                 }
                 else if (crvIn.IsEllipse() || IsParabolaOrHyperbola(crvIn))
                 {
-                    if (!includeOtherConical) return (null, 0.0, "Skipped conical curve.");
+                    if (!includeOtherConical) return (null, 0.0, true, "Skipped conical curve.");
                 }
                 else
                 {
                     ncIn = crvIn as NurbsCurve ?? crvIn.ToNurbsCurve();
-                    if (ncIn == null) return (null, 0.0, "Failed to convert to NurbsCurve.");
+                    if (ncIn == null) return (null, 0.0, true, "Failed to convert to NurbsCurve.");
                     ownsNcIn = !ReferenceEquals(ncIn, crvIn);
 
                     if (ncIn.IsRational)
                     {
-                        if (!includeRational) return (null, 0.0, "Skipped rational curve.");
+                        if (!includeRational) return (null, 0.0, true, "Skipped rational curve.");
                     }
                     else if (ncIn.SpanCount == 1 && activeTargets.Contains(ncIn.Degree))
                     {
-                        if (!includeBeziers) return (null, 0.0, $"Already a degree {ncIn.Degree} Bezier.");
+                        if (!includeBeziers) return (null, 0.0, true, $"Already a degree {ncIn.Degree} Bezier.");
                     }
                 }
 
                 if (ncIn == null)
                 {
                     ncIn = crvIn.ToNurbsCurve();
-                    if (ncIn == null) return (null, 0.0, "Failed to convert to NurbsCurve.");
+                    if (ncIn == null) return (null, 0.0, true, "Failed to convert to NurbsCurve.");
                     ownsNcIn = !ReferenceEquals(ncIn, crvIn);
                 }
 
@@ -139,14 +167,14 @@ namespace CADacombs.Core.Curves
                         if (activeTargets.Contains(ncIn.Degree))
                         {
                             if (debug) log.AppendLine($"Hoisted knot removal succeeded in {sw.ElapsedMilliseconds - t0}ms. Dev: {optResult.MaxDeviation:E3}");
-                            return (successfulCurve, optResult.MaxDeviation, log.ToString());
+                            return (successfulCurve, optResult.MaxDeviation, false, log.ToString());
                         }
                         else
                         {
                             int nextAllowed = activeTargets.Where(d => d > ncIn.Degree).Min();
                             successfulCurve.IncreaseDegree(nextAllowed);
                             if (debug) log.AppendLine($"Hoisted knot removal + Elevation to {nextAllowed} succeeded in {sw.ElapsedMilliseconds - t0}ms. Dev: {optResult.MaxDeviation:E3}");
-                            return (successfulCurve, optResult.MaxDeviation, log.ToString());
+                            return (successfulCurve, optResult.MaxDeviation, false, log.ToString());
                         }
                     }
 
@@ -161,6 +189,7 @@ namespace CADacombs.Core.Curves
                 // 2. Ascending Fallback Loop (minAllowedDeg to maxTarget)
                 int maxLoopDeg = isAlreadyValidBezier ? Math.Min(maxTarget, ncIn.Degree - 1) : maxTarget;
                 bool preserveTans = preserveEnds != KnotRemovalUtils.PreserveEndType.None;
+                bool allowEarlyReject = !trackBestFailureDev;
 
                 for (int deg = minAllowedDeg; deg <= maxLoopDeg; deg++)
                 {
@@ -184,7 +213,7 @@ namespace CADacombs.Core.Curves
                     if (deg == 3)
                     {
                         long t1 = sw.ElapsedMilliseconds;
-                        var cubic = TryCubicBulgeFit(crvIn, distTol, activeDevTol, out double cubicDev);
+                        var cubic = TryCubicBulgeFit(crvIn, distTol, activeDevTol, out double cubicDev, allowEarlyReject);
                         if (cubic != null)
                         {
                             if (cubicDev <= activeDevTol)
@@ -195,6 +224,8 @@ namespace CADacombs.Core.Curves
                             }
                             else
                             {
+                                if (trackBestFailureDev && cubicDev < bestFailedDev)
+                                    bestFailedDev = cubicDev;
                                 cubic.Dispose();
                             }
                         }
@@ -202,7 +233,7 @@ namespace CADacombs.Core.Curves
                     else if (preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature && deg >= 5)
                     {
                         long tG2 = sw.ElapsedMilliseconds;
-                        var g2Bez = TryG2BezierFit(crvIn, deg, distTol, activeDevTol, docAngRad, docRelTol, out double g2Dev);
+                        var g2Bez = TryG2BezierFit(crvIn, deg, distTol, activeDevTol, docAngRad, docRelTol, out double g2Dev, allowEarlyReject);
                         if (g2Bez != null)
                         {
                             if (g2Dev <= activeDevTol)
@@ -213,6 +244,8 @@ namespace CADacombs.Core.Curves
                             }
                             else
                             {
+                                if (trackBestFailureDev && g2Dev < bestFailedDev)
+                                    bestFailedDev = g2Dev;
                                 g2Bez.Dispose();
                             }
                         }
@@ -237,7 +270,8 @@ namespace CADacombs.Core.Curves
 
                             if (endCondPassed && Curve.GetDistancesBetweenCurves(crvIn, rebuilt, distTol, out double dev, out _, out _, out _, out _, out _))
                             {
-                                if (dev <= activeDevTol)
+                                bool shouldCheckContinuity = (dev <= activeDevTol) || (trackBestFailureDev && dev < bestFailedDev);
+                                if (shouldCheckContinuity)
                                 {
                                     bool continuityPassed = true;
                                     if (preserveTans)
@@ -262,10 +296,17 @@ namespace CADacombs.Core.Curves
 
                                     if (continuityPassed)
                                     {
-                                        successfulCurve = rebuilt;
-                                        successfulDev = dev;
-                                        rebuilt = null;
-                                        logMsg = $"Rebuild deg {deg} succeeded in {sw.ElapsedMilliseconds - t2}ms. Dev: {successfulDev:E3}";
+                                        if (dev <= activeDevTol)
+                                        {
+                                            successfulCurve = rebuilt;
+                                            successfulDev = dev;
+                                            rebuilt = null;
+                                            logMsg = $"Rebuild deg {deg} succeeded in {sw.ElapsedMilliseconds - t2}ms. Dev: {successfulDev:E3}";
+                                        }
+                                        else
+                                        {
+                                            bestFailedDev = dev;
+                                        }
                                     }
                                 }
                             }
@@ -278,7 +319,7 @@ namespace CADacombs.Core.Curves
                         if (activeTargets.Contains(deg))
                         {
                             if (debug) log.AppendLine(logMsg);
-                            return (successfulCurve, successfulDev, log.ToString());
+                            return (successfulCurve, successfulDev, false, log.ToString());
                         }
                         else
                         {
@@ -292,7 +333,7 @@ namespace CADacombs.Core.Curves
 
                             successfulCurve.IncreaseDegree(nextAllowed);
                             if (debug) log.AppendLine(logMsg + $" -> Elevated to Degree {nextAllowed}");
-                            return (successfulCurve, successfulDev, log.ToString());
+                            return (successfulCurve, successfulDev, false, log.ToString());
                         }
                     }
                 }
@@ -303,7 +344,9 @@ namespace CADacombs.Core.Curves
                     if (targetDegrees.Contains(ncIn.Degree))
                     {
                         if (debug) log.AppendLine($"Already a valid degree {ncIn.Degree} Bezier; no lower target degree met tolerance.");
-                        return (null, 0.0, log.ToString());
+                        double failDev = (trackBestFailureDev && bestFailedDev < double.MaxValue) ? bestFailedDev : 0.0;
+                        bool skipped = !trackBestFailureDev || bestFailedDev == double.MaxValue;
+                        return (null, failDev, skipped, log.ToString());
                     }
                     else if (ncIn.Degree < maxTarget)
                     {
@@ -312,14 +355,32 @@ namespace CADacombs.Core.Curves
                         if (elevated != null && elevated.IncreaseDegree(nextAllowed))
                         {
                             if (debug) log.AppendLine($"Exact degree elevation from {ncIn.Degree} to {nextAllowed} succeeded. Dev: 0.000E+000");
-                            return (elevated, 0.0, log.ToString());
+                            return (elevated, 0.0, false, log.ToString());
                         }
                         elevated?.Dispose();
                     }
                 }
 
+                // 4. Failure deviation measurement for hoisted knot removal path (only when requested on failure)
+                if (trackBestFailureDev && canUseKnotRemoval && ncIn.Degree >= minAllowedDeg && ncIn.Degree <= maxTarget)
+                {
+                    var optUnbounded = KnotRemovalUtils.OptimizeKnots(ncIn, double.MaxValue, preserveEnds, false);
+                    if (optUnbounded.OptimizedCurve != null)
+                    {
+                        if (optUnbounded.OptimizedCurve.SpanCount == 1 && optUnbounded.MaxDeviation < bestFailedDev)
+                            bestFailedDev = optUnbounded.MaxDeviation;
+
+                        if (!ReferenceEquals(optUnbounded.OptimizedCurve, ncIn) &&
+                            !ReferenceEquals(optUnbounded.OptimizedCurve, crvIn))
+                        {
+                            optUnbounded.OptimizedCurve.Dispose();
+                        }
+                    }
+                }
+
                 if (debug) { sw.Stop(); log.AppendLine($"Total process failed after {sw.ElapsedMilliseconds}ms."); }
-                return (null, 0.0, log.ToString());
+                double outFailDev = (trackBestFailureDev && bestFailedDev < double.MaxValue) ? bestFailedDev : 0.0;
+                return (null, outFailDev, false, log.ToString());
             }
             finally
             {
@@ -417,7 +478,7 @@ namespace CADacombs.Core.Curves
         /// early-exiting without native OpenNURBS calls when outside activeDevTol and verifying/polishing
         /// feasible candidates via Curve.GetDistancesBetweenCurves.
         /// </summary>
-        private static NurbsCurve TryCubicBulgeFit(Curve crvIn, double distTol, double activeDevTol, out double minDev)
+        private static NurbsCurve TryCubicBulgeFit(Curve crvIn, double distTol, double activeDevTol, out double minDev, bool allowEarlyReject = true)
         {
             minDev = double.MaxValue;
 
@@ -666,7 +727,7 @@ namespace CADacombs.Core.Curves
 
             // Stage 3: Safe early rejection without native OpenNURBS calls when activeDevTol is finite.
             // Because samples[k] lie strictly on crvIn, FwdLowerBound <= true Hausdorff deviation for each candidate.
-            if (activeDevTol < double.MaxValue)
+            if (allowEarlyReject && activeDevTol < double.MaxValue)
             {
                 double bestLowerBound = Math.Min(symMetrics.FwdLowerBound, asymFromL2.FwdLb);
                 double rejectCutoff = Math.Max(activeDevTol * 1.35, activeDevTol + 10.0 * distTol);
@@ -910,7 +971,8 @@ namespace CADacombs.Core.Curves
             double activeDevTol,
             double docAngRad,
             double docRelTol,
-            out double minDev)
+            out double minDev,
+            bool allowEarlyReject = true)
         {
             minDev = double.MaxValue;
             if (crvIn == null || deg < 5)
@@ -1364,7 +1426,7 @@ namespace CADacombs.Core.Curves
             }
 
             // Stage 3: Safe early rejection without native OpenNURBS calls when outside activeDevTol
-            if (activeDevTol < double.MaxValue)
+            if (allowEarlyReject && activeDevTol < double.MaxValue)
             {
                 double rejectCutoff = Math.Max(activeDevTol * 1.35, activeDevTol + 10.0 * distTol);
                 if (bestFwdLb > rejectCutoff)
