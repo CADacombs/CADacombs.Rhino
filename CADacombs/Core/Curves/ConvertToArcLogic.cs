@@ -217,7 +217,7 @@ namespace CADacombs.Core.Curves
                             if (segConverted == 0)
                                 continue;
 
-                            using (PolyCurve outPoly = CurveConvertUtils.BuildFlatPolyCurve(outSegs))
+                            using (PolyCurve outPoly = CurveConvertUtils.BuildFlatPolyCurve(outSegs, pc.IsClosed, Math.Max(doc.ModelAbsoluteTolerance, 1e-6)))
                             {
                                 if (outPoly == null)
                                 {

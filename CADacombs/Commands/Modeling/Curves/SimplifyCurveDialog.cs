@@ -65,10 +65,15 @@ namespace CADacombs.Commands.Modeling.Curves
 
         // Tab 2: NURBS
         private CheckBox _chkSpansToBeziers;
+        private CheckBox _chkBezierMatchInputDeg;
         private CheckBox[] _chkBezierDegrees;
         private CheckBox _chkMakeUniform;
         private CheckBox[] _chkUniformDegrees;
+        private CheckBox _chkUniformIncreaseSpans;
         private DropDown _dropKnotSplit;
+        private CheckBox _chkConvertToNonrational;
+        private CheckBox _chkPreserveArcShaped;
+        private CheckBox _chkPreserveOtherConics;
 
         // Tab 3: Joints (aligned with SmoothCrvJointsDialog)
         private CheckBox _chkSmoothJoints;
@@ -91,6 +96,7 @@ namespace CADacombs.Commands.Modeling.Curves
         private Button _btnReport;
         private CheckBox _chkReportToClipboard;
         private CheckBox _chkDebug;
+        private Button _btnResetDefaults;
 
         // Report header (pinned above resizable report scroll area)
         private Control _reportHeaderSection;
@@ -118,6 +124,7 @@ namespace CADacombs.Commands.Modeling.Curves
         private Drawable _btnColorNurbs;
         private Font _swatchFont;
         private CheckBox _chkDeleteInput;
+        private CheckBox _chkDuplicateAttributes;
         private Button _btnOk;
         private Button _btnCancel;
 
@@ -128,6 +135,7 @@ namespace CADacombs.Commands.Modeling.Curves
 
         private bool _previewPending = false;
         private bool _isUpdatingTextProgrammatically = false;
+        private bool _isSuppressingOptionEvents = false;
         private bool _hasAppliedMeasuredSize = false;
         private UITimer _typingTimer;
 
@@ -167,6 +175,7 @@ namespace CADacombs.Commands.Modeling.Curves
 
         public bool HasChanges { get; private set; }
         public bool DeleteInput => _chkDeleteInput?.Checked ?? SimplifyCrvOptions.DeleteInput;
+        public bool DuplicateAttributes => _chkDuplicateAttributes?.Checked ?? SimplifyCrvOptions.DuplicateAttributes;
 
         private sealed class ReportRowWidgets
         {
@@ -203,16 +212,7 @@ namespace CADacombs.Commands.Modeling.Curves
             _inputCurves = inputCurves;
             _conduit = conduit;
 
-            if (SimplifyCrvOptions.DistanceTolerance < 0)
-                SimplifyCrvOptions.DistanceTolerance = SimplifyCrvOptions.GetDefaultDistTol();
-            if (SimplifyCrvOptions.MinKinkAngle < 0)
-                SimplifyCrvOptions.MinKinkAngle = 5.0;
-            if (SimplifyCrvOptions.LineDistanceTolerance < 0)
-                SimplifyCrvOptions.LineDistanceTolerance = SimplifyCrvOptions.GetDefaultLineTol();
-            if (SimplifyCrvOptions.ArcBulgeTolerance < 0)
-                SimplifyCrvOptions.ArcBulgeTolerance = SimplifyCrvOptions.GetDefaultArcBulgeTol();
-            if (SimplifyCrvOptions.MinSegmentLength < 0)
-                SimplifyCrvOptions.MinSegmentLength = SimplifyCrvOptions.GetDefaultMinSegLength();
+            SimplifyCrvOptions.EnsureDefaultsAndSyncUnits(RhinoDoc.ActiveDoc);
 
             _typingTimer = new UITimer { Interval = 1.0 };
             _typingTimer.Elapsed += OnTypingTimerElapsed;
@@ -538,6 +538,13 @@ namespace CADacombs.Commands.Modeling.Curves
             // --- TAB 2: NURBS ---
             _chkSpansToBeziers = new CheckBox { Text = "Convert NURBS sections to Beziers", Checked = SimplifyCrvOptions.ConvertBeziers };
 
+            _chkBezierMatchInputDeg = new CheckBox
+            {
+                Text = "Match input",
+                Checked = SimplifyCrvOptions.BezierMatchInputDegree,
+                ToolTip = "Keep each curve or span's existing degree when converting to Bezier."
+            };
+
             _chkBezierDegrees = new CheckBox[BezierDegreeValues.Length];
             for (int i = 0; i < BezierDegreeValues.Length; i++)
             {
@@ -564,11 +571,39 @@ namespace CADacombs.Commands.Modeling.Curves
                 _chkUniformDegrees[i].CheckedChanged += OnOptionChanged;
             }
 
+            _chkUniformIncreaseSpans = new CheckBox
+            {
+                Text = "Increase spans as needed",
+                Checked = SimplifyCrvOptions.UniformIncreaseSpans,
+                ToolTip = "Allow increasing span count when needed to meet Max dist deviation."
+            };
+
             _dropKnotSplit = new DropDown();
             _dropKnotSplit.Items.Add("Do not split");
             _dropKnotSplit.Items.Add("Split at geometric kinks");
             _dropKnotSplit.Items.Add("Split at kinks and curvature breaks");
             _dropKnotSplit.SelectedIndex = Math.Max(0, Math.Min(2, SimplifyCrvOptions.KnotSplitMode));
+
+            _chkConvertToNonrational = new CheckBox
+            {
+                Text = "Convert to non-rational",
+                Checked = SimplifyCrvOptions.ConvertToNonrational,
+                ToolTip = "Convert rational NURBS spans (non-unit weights) to non-rational polynomial NURBS during Bezier and Uniform conversion."
+            };
+
+            _chkPreserveArcShaped = new CheckBox
+            {
+                Text = "Preserve arc-shaped curves",
+                Checked = SimplifyCrvOptions.PreserveArcShapedCurves,
+                ToolTip = "Prevent Bezier and Uniform conversion from modifying curves or spans that are circular arcs within ZeroTolerance."
+            };
+
+            _chkPreserveOtherConics = new CheckBox
+            {
+                Text = "Preserve other rational conics",
+                Checked = SimplifyCrvOptions.PreserveOtherRationalConics,
+                ToolTip = "Prevent Bezier and Uniform conversion from modifying rational elliptical, parabolic, or hyperbolic curves or spans within ZeroTolerance."
+            };
 
             // --- TAB 3: JOINTS (aligned with SmoothCrvJointsDialog) ---
             _chkSmoothJoints = new CheckBox { Text = "Smooth joints", Checked = SimplifyCrvOptions.SmoothJoints };
@@ -666,6 +701,13 @@ namespace CADacombs.Commands.Modeling.Curves
                 }
             };
 
+            _btnResetDefaults = new Button
+            {
+                Text = "Reset defaults",
+                ToolTip = "Restore all options and tolerances to their default values for the active document."
+            };
+            _btnResetDefaults.Click += OnResetDefaultsClicked;
+
             // --- REPORT HEADER & BOTTOM ACTION CONTROLS ---
             _rblConversionState = new RadioButtonList { Orientation = Orientation.Horizontal, Spacing = new Size(10, 0) };
             _rblConversionState.Items.Add(new ListItem { Text = "Apply conversions", Key = "On" });
@@ -735,6 +777,18 @@ namespace CADacombs.Commands.Modeling.Curves
                 Checked = SimplifyCrvOptions.DeleteInput
             };
 
+            _chkDuplicateAttributes = new CheckBox
+            {
+                Text = "Duplicate attributes",
+                Checked = SimplifyCrvOptions.DuplicateAttributes,
+                Enabled = !(_chkDeleteInput.Checked ?? true),
+                ToolTip = "When Delete input is unchecked, copy the input curve's layer and object attributes to the new curve. When unchecked, use default attributes on the current layer."
+            };
+            _chkDeleteInput.CheckedChanged += (s, e) =>
+            {
+                _chkDuplicateAttributes.Enabled = !(_chkDeleteInput.Checked ?? false);
+            };
+
             _btnOk = new Button { Text = "OK", Enabled = false };
             _btnOk.Click += (s, e) =>
             {
@@ -774,8 +828,13 @@ namespace CADacombs.Commands.Modeling.Curves
             _chkPolylineOutput.CheckedChanged += OnOptionChanged;
 
             _chkSpansToBeziers.CheckedChanged += OnOptionChanged;
+            _chkBezierMatchInputDeg.CheckedChanged += OnOptionChanged;
             _chkMakeUniform.CheckedChanged += OnOptionChanged;
+            _chkUniformIncreaseSpans.CheckedChanged += OnOptionChanged;
             _dropKnotSplit.SelectedIndexChanged += OnOptionChanged;
+            _chkConvertToNonrational.CheckedChanged += OnOptionChanged;
+            _chkPreserveArcShaped.CheckedChanged += OnOptionChanged;
+            _chkPreserveOtherConics.CheckedChanged += OnOptionChanged;
 
             _chkSmoothJoints.CheckedChanged += OnOptionChanged;
             _dropSmoothMode.SelectedIndexChanged += OnOptionChanged;
@@ -888,9 +947,21 @@ namespace CADacombs.Commands.Modeling.Curves
                 }
             };
 
-            // 3. TAB 2: NURBS (single-row Bezier 2-7 and single-row Uniform 3-5)
+            // 3. TAB 2: NURBS (compact Bezier 2-7 + Match input, Uniform 3-5 + Increase spans, Knot splitting, and rationality/conic guards)
             var bezierDegRow = new StackLayout { Orientation = Orientation.Horizontal, Spacing = 5 };
             for (int i = 0; i < _chkBezierDegrees.Length; i++) bezierDegRow.Items.Add(_chkBezierDegrees[i]);
+
+            var bezierDegHeaderRow = new StackLayout
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 10,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Items =
+                {
+                    new Label { Text = "Degrees", VerticalAlignment = VerticalAlignment.Center },
+                    _chkBezierMatchInputDeg
+                }
+            };
 
             var bezierDegBlock = new StackLayout
             {
@@ -898,22 +969,28 @@ namespace CADacombs.Commands.Modeling.Curves
                 Spacing = 2,
                 Items =
                 {
-                    new Label { Text = "Degrees" },
+                    bezierDegHeaderRow,
                     new Panel { Padding = new Padding(6, 0, 0, 0), Content = bezierDegRow }
                 }
             };
 
-            var uniformDegRow = new StackLayout { Orientation = Orientation.Horizontal, Spacing = 5 };
-            for (int i = 0; i < _chkUniformDegrees.Length; i++) uniformDegRow.Items.Add(_chkUniformDegrees[i]);
+            var uniformDegInlineRow = new StackLayout
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Items = { new Label { Text = "Degrees", VerticalAlignment = VerticalAlignment.Center } }
+            };
+            for (int i = 0; i < _chkUniformDegrees.Length; i++) uniformDegInlineRow.Items.Add(_chkUniformDegrees[i]);
 
             var uniformDegBlock = new StackLayout
             {
                 Padding = new Padding(16, 0, 0, 2),
-                Spacing = 2,
+                Spacing = 3,
                 Items =
                 {
-                    new Label { Text = "Degrees" },
-                    new Panel { Padding = new Padding(6, 0, 0, 0), Content = uniformDegRow }
+                    uniformDegInlineRow,
+                    _chkUniformIncreaseSpans
                 }
             };
 
@@ -926,7 +1003,7 @@ namespace CADacombs.Commands.Modeling.Curves
             _nurbsContent = new StackLayout
             {
                 Padding = new Padding(7),
-                Spacing = 5,
+                Spacing = 4,
                 HorizontalContentAlignment = HorizontalAlignment.Stretch,
                 Items =
                 {
@@ -935,7 +1012,11 @@ namespace CADacombs.Commands.Modeling.Curves
                     _chkMakeUniform,
                     uniformDegBlock,
                     new Label { Text = "Knot splitting" },
-                    knotSplitDropRow
+                    knotSplitDropRow,
+                    CreateCenteredHairline(),
+                    _chkConvertToNonrational,
+                    _chkPreserveArcShaped,
+                    _chkPreserveOtherConics
                 }
             };
 
@@ -990,6 +1071,12 @@ namespace CADacombs.Commands.Modeling.Curves
                 Items = { _btnReport, _chkReportToClipboard }
             };
 
+            var resetRow = new StackLayout
+            {
+                Orientation = Orientation.Horizontal,
+                Items = { _btnResetDefaults }
+            };
+
             _diagContent = new StackLayout
             {
                 Padding = new Padding(7),
@@ -998,7 +1085,9 @@ namespace CADacombs.Commands.Modeling.Curves
                 Items =
                 {
                     reportRow,
-                    _chkDebug
+                    _chkDebug,
+                    CreateCenteredHairline(),
+                    resetRow
                 }
             };
 
@@ -1135,6 +1224,14 @@ namespace CADacombs.Commands.Modeling.Curves
                 }
             };
 
+            var outputOptsRow = new StackLayout
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 12,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Items = { _chkDeleteInput, _chkDuplicateAttributes }
+            };
+
             _actionSection = new StackLayout
             {
                 Spacing = 4,
@@ -1142,7 +1239,7 @@ namespace CADacombs.Commands.Modeling.Curves
                 Items =
                 {
                     previewBar,
-                    _chkDeleteInput,
+                    outputOptsRow,
                     okCancelRow
                 }
             };
@@ -1561,9 +1658,13 @@ namespace CADacombs.Commands.Modeling.Curves
             _txtArcBulgeTol.Enabled = globalEnabled && (_chkSpansToArcs.Checked ?? false);
 
             bool bezEnabled = globalEnabled && (_chkSpansToBeziers.Checked ?? false);
+            if (_chkBezierMatchInputDeg != null)
+                _chkBezierMatchInputDeg.Enabled = bezEnabled;
+
+            bool bezDegListEnabled = bezEnabled && !(_chkBezierMatchInputDeg?.Checked ?? false);
             if (_chkBezierDegrees != null)
             {
-                foreach (var chk in _chkBezierDegrees) chk.Enabled = bezEnabled;
+                foreach (var chk in _chkBezierDegrees) chk.Enabled = bezDegListEnabled;
             }
 
             bool uniformEnabled = globalEnabled && (_chkMakeUniform.Checked ?? false);
@@ -1571,6 +1672,19 @@ namespace CADacombs.Commands.Modeling.Curves
             {
                 foreach (var chk in _chkUniformDegrees) chk.Enabled = uniformEnabled;
             }
+            if (_chkUniformIncreaseSpans != null)
+                _chkUniformIncreaseSpans.Enabled = uniformEnabled;
+
+            bool anyNurbsConversion = bezEnabled || uniformEnabled;
+            if (_chkConvertToNonrational != null)
+                _chkConvertToNonrational.Enabled = anyNurbsConversion;
+            if (_chkPreserveArcShaped != null)
+                _chkPreserveArcShaped.Enabled = anyNurbsConversion;
+            if (_chkPreserveOtherConics != null)
+                _chkPreserveOtherConics.Enabled = anyNurbsConversion;
+
+            if (_chkDuplicateAttributes != null)
+                _chkDuplicateAttributes.Enabled = !(_chkDeleteInput?.Checked ?? true);
 
             bool smoothEnabled = globalEnabled && (_chkSmoothJoints.Checked ?? false);
             _dropSmoothMode.Enabled = smoothEnabled;
@@ -1631,6 +1745,7 @@ namespace CADacombs.Commands.Modeling.Curves
             SimplifyCrvOptions.ConvertBeziers = _chkSpansToBeziers.Checked ?? false;
             SimplifyCrvOptions.MakeUniform = _chkMakeUniform.Checked ?? false;
 
+            SimplifyCrvOptions.BezierMatchInputDegree = _chkBezierMatchInputDeg.Checked ?? false;
             SimplifyCrvOptions.TargetDegrees.Clear();
             for (int i = 0; i < BezierDegreeValues.Length; i++)
             {
@@ -1644,8 +1759,14 @@ namespace CADacombs.Commands.Modeling.Curves
                 if (_chkUniformDegrees[i].Checked == true)
                     SimplifyCrvOptions.UniformTargetDegrees.Add(UniformDegreeValues[i]);
             }
+            SimplifyCrvOptions.UniformIncreaseSpans = _chkUniformIncreaseSpans.Checked ?? true;
+
+            SimplifyCrvOptions.ConvertToNonrational = _chkConvertToNonrational.Checked ?? true;
+            SimplifyCrvOptions.PreserveArcShapedCurves = _chkPreserveArcShaped.Checked ?? true;
+            SimplifyCrvOptions.PreserveOtherRationalConics = _chkPreserveOtherConics.Checked ?? true;
 
             SimplifyCrvOptions.DeleteInput = _chkDeleteInput.Checked ?? true;
+            SimplifyCrvOptions.DuplicateAttributes = _chkDuplicateAttributes.Checked ?? true;
 
             SimplifyCrvOptions.KnotSplitMode = _dropKnotSplit.SelectedIndex;
 
@@ -1677,7 +1798,92 @@ namespace CADacombs.Commands.Modeling.Curves
 
         private void OnOptionChanged(object sender, EventArgs e)
         {
+            if (_isSuppressingOptionEvents) return;
             UpdateControlEnableStates();
+            UpdatePreview(true);
+        }
+
+        private void OnResetDefaultsClicked(object sender, EventArgs e)
+        {
+            _typingTimer.Stop();
+            SimplifyCrvOptions.ResetToDefaults(RhinoDoc.ActiveDoc);
+
+            int prec = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision : 4;
+
+            _isUpdatingTextProgrammatically = true;
+            _isSuppressingOptionEvents = true;
+            try
+            {
+                _initDistTolText = FormatUtils.FormatForInput(SimplifyCrvOptions.DistanceTolerance, prec);
+                _initMinSegLenText = FormatUtils.FormatForInput(SimplifyCrvOptions.MinSegmentLength, prec);
+                _initLineDistTolText = FormatUtils.FormatForInput(SimplifyCrvOptions.LineDistanceTolerance, prec);
+                _initArcBulgeTolText = FormatUtils.FormatForInput(SimplifyCrvOptions.ArcBulgeTolerance, prec);
+
+                _txtDistTol.Text = _initDistTolText;
+                _txtDistTol.BackgroundColor = Colors.White;
+                _txtMinSegLen.Text = _initMinSegLenText;
+                _txtMinSegLen.BackgroundColor = Colors.White;
+                _txtMinKinkAngle.Text = SimplifyCrvOptions.MinKinkAngle.ToString("G");
+                _txtMinKinkAngle.BackgroundColor = Colors.White;
+                _txtLineDistTol.Text = _initLineDistTolText;
+                _txtLineDistTol.BackgroundColor = Colors.White;
+                _txtArcBulgeTol.Text = _initArcBulgeTolText;
+                _txtArcBulgeTol.BackgroundColor = Colors.White;
+
+                _dropPriority.SelectedIndex = Math.Max(0, Math.Min(1, SimplifyCrvOptions.PriorityMode));
+                _rblConversionState.SelectedKey = "On";
+
+                _chkSpansToLines.Checked = SimplifyCrvOptions.ConvertLines;
+                _chkSpansToArcs.Checked = SimplifyCrvOptions.ConvertArcs;
+                _chkPolylineOutput.Checked = SimplifyCrvOptions.MergePolylines;
+
+                _chkSpansToBeziers.Checked = SimplifyCrvOptions.ConvertBeziers;
+                _chkBezierMatchInputDeg.Checked = SimplifyCrvOptions.BezierMatchInputDegree;
+                for (int i = 0; i < BezierDegreeValues.Length; i++)
+                    _chkBezierDegrees[i].Checked = SimplifyCrvOptions.TargetDegrees.Contains(BezierDegreeValues[i]);
+
+                _chkMakeUniform.Checked = SimplifyCrvOptions.MakeUniform;
+                for (int i = 0; i < UniformDegreeValues.Length; i++)
+                    _chkUniformDegrees[i].Checked = SimplifyCrvOptions.UniformTargetDegrees.Contains(UniformDegreeValues[i]);
+                _chkUniformIncreaseSpans.Checked = SimplifyCrvOptions.UniformIncreaseSpans;
+
+                _dropKnotSplit.SelectedIndex = Math.Max(0, Math.Min(2, SimplifyCrvOptions.KnotSplitMode));
+                _chkConvertToNonrational.Checked = SimplifyCrvOptions.ConvertToNonrational;
+                _chkPreserveArcShaped.Checked = SimplifyCrvOptions.PreserveArcShapedCurves;
+                _chkPreserveOtherConics.Checked = SimplifyCrvOptions.PreserveOtherRationalConics;
+
+                _chkSmoothJoints.Checked = SimplifyCrvOptions.SmoothJoints;
+                _dropSmoothMode.SelectedIndex = Math.Max(0, Math.Min(2, SimplifyCrvOptions.SmoothJointsMode));
+                _dropSmoothOpenEnds.SelectedIndex = Math.Max(0, Math.Min(3, SimplifyCrvOptions.SmoothPreserveOpenEnds));
+                _dropSmoothLineMode.SelectedIndex = Math.Max(0, Math.Min(2, SimplifyCrvOptions.SmoothLineMode));
+                _dropSmoothArcMode.SelectedIndex = Math.Max(0, Math.Min(2, SimplifyCrvOptions.SmoothArcMode));
+                _dropSmoothNurbsMode.SelectedIndex = Math.Max(0, Math.Min(2, SimplifyCrvOptions.SmoothNurbsMode));
+
+                _chkSmoothIncrAsNeeded.Checked = SimplifyCrvOptions.SmoothIncrAsNeeded != 2;
+                if (SimplifyCrvOptions.SmoothIncrAsNeeded == 1) _rbSmoothSpan.Checked = true;
+                else _rbSmoothDeg.Checked = true;
+
+                _chkSmoothPreventInflections.Checked = SimplifyCrvOptions.SmoothPreventExtraInflections;
+                _chkSmoothPreserveInternalCont.Checked = SimplifyCrvOptions.SmoothPreserveInternalContinuity;
+                if (SimplifyCrvOptions.SmoothMaxInternalContinuity == 3) _rbSmoothIntG3.Checked = true;
+                else _rbSmoothIntG2.Checked = true;
+
+                _txtPreviewThk.Text = SimplifyCrvOptions.PreviewThickness.ToString();
+                _txtPreviewThk.BackgroundColor = Colors.White;
+                _txtPreviewTimeout.Text = SimplifyCrvOptions.AutoPreviewTimeout.ToString();
+                _txtPreviewTimeout.BackgroundColor = Colors.White;
+
+                _chkDeleteInput.Checked = SimplifyCrvOptions.DeleteInput;
+                _chkDuplicateAttributes.Checked = SimplifyCrvOptions.DuplicateAttributes;
+            }
+            finally
+            {
+                _isSuppressingOptionEvents = false;
+                _isUpdatingTextProgrammatically = false;
+            }
+
+            UpdateControlEnableStates();
+            SyncConduitSettings();
             UpdatePreview(true);
         }
 
@@ -1737,9 +1943,11 @@ namespace CADacombs.Commands.Modeling.Curves
             sb.AppendLine("=== CADacombs ccSimplifyCrv Report (v0.2.12-alpha) ===");
             sb.AppendLine($"Doc      : AbsTol={docAbsTol:G} | AngleTol={docAngTol:G} deg | Units={units} | InputCurves={_inputCurves.Count}");
             string priorityName = _dropPriority.SelectedIndex == 1 ? "JointContinuity" : "SimplerCurveTypes";
-            sb.AppendLine($"Global   : Mode={(_rblConversionState.SelectedKey == "On" ? "Apply" : "Original")} | MaxDistDev={_txtDistTol.Text} | MinSegLen={_txtMinSegLen.Text} | MinKink={_txtMinKinkAngle.Text} deg | Priority={priorityName} | DeleteInput={OnOff(_chkDeleteInput)} | Thk={GetPreviewThickness()} | T/O={GetPreviewTimeoutSec()}s");
+            string bezTargetDesc = (_chkBezierMatchInputDeg.Checked == true) ? "MatchInput" : $"[{string.Join(",", bezDegs)}]";
+            sb.AppendLine($"Global   : Mode={(_rblConversionState.SelectedKey == "On" ? "Apply" : "Original")} | MaxDistDev={_txtDistTol.Text} | MinSegLen={_txtMinSegLen.Text} | MinKink={_txtMinKinkAngle.Text} deg | Priority={priorityName} | DeleteInput={OnOff(_chkDeleteInput)} (DupAttr={OnOff(_chkDuplicateAttributes)}) | Thk={GetPreviewThickness()} | T/O={GetPreviewTimeoutSec()}s");
             sb.AppendLine($"Analytic : Lines={OnOff(_chkSpansToLines)} (Tol={_txtLineDistTol.Text}) | Arcs={OnOff(_chkSpansToArcs)} (MinBulge={_txtArcBulgeTol.Text}) | MergePolylines={OnOff(_chkPolylineOutput)}");
-            sb.AppendLine($"NURBS    : Beziers={OnOff(_chkSpansToBeziers)} [{string.Join(",", bezDegs)}] | MakeUniform={OnOff(_chkMakeUniform)} [{string.Join(",", uniDegs)}] | KnotSplit={SafeName(knotSplitNames, _dropKnotSplit.SelectedIndex)}");
+            sb.AppendLine($"NURBS    : Beziers={OnOff(_chkSpansToBeziers)} {bezTargetDesc} | MakeUniform={OnOff(_chkMakeUniform)} [{string.Join(",", uniDegs)}] (IncrSpans={OnOff(_chkUniformIncreaseSpans)}) | KnotSplit={SafeName(knotSplitNames, _dropKnotSplit.SelectedIndex)}");
+            sb.AppendLine($"           ConvertToNonRational={OnOff(_chkConvertToNonrational)} | PreserveArcShaped={OnOff(_chkPreserveArcShaped)} | PreserveOtherConics={OnOff(_chkPreserveOtherConics)}");
             sb.AppendLine($"Joints   : Smooth={OnOff(_chkSmoothJoints)} ({SafeName(smoothModeNames, _dropSmoothMode.SelectedIndex)}) | OpenEnds={SafeName(openEndNames, _dropSmoothOpenEnds.SelectedIndex)}");
             sb.AppendLine($"           Lines={SafeName(lineModeNames, _dropSmoothLineMode.SelectedIndex)} | Arcs={SafeName(arcModeNames, _dropSmoothArcMode.SelectedIndex)} | NURBS={SafeName(nurbsModeNames, _dropSmoothNurbsMode.SelectedIndex)} | Incr={incrNames[incrIdx]}");
             sb.AppendLine($"           RejectInflections={OnOff(_chkSmoothPreventInflections)} | PreserveKnotCont={OnOff(_chkSmoothPreserveInternalCont)} (thru {(_rbSmoothIntG3.Checked ? "G3" : "G2")})");
@@ -1944,11 +2152,18 @@ namespace CADacombs.Commands.Modeling.Curves
 
             if (_chkSpansToBeziers.Checked == true)
             {
-                sb.Append("|B:");
-                for (int i = 0; i < BezierDegreeValues.Length; i++)
+                if (_chkBezierMatchInputDeg.Checked == true)
                 {
-                    if (_chkBezierDegrees[i].Checked == true)
-                        sb.Append(BezierDegreeValues[i]).Append(',');
+                    sb.Append("|B:match");
+                }
+                else
+                {
+                    sb.Append("|B:");
+                    for (int i = 0; i < BezierDegreeValues.Length; i++)
+                    {
+                        if (_chkBezierDegrees[i].Checked == true)
+                            sb.Append(BezierDegreeValues[i]).Append(',');
+                    }
                 }
             }
             else
@@ -1958,7 +2173,7 @@ namespace CADacombs.Commands.Modeling.Curves
 
             if (_chkMakeUniform.Checked == true)
             {
-                sb.Append("|U:");
+                sb.Append("|U:").Append(_chkUniformIncreaseSpans.Checked == true ? "inc:" : "fix:");
                 for (int i = 0; i < UniformDegreeValues.Length; i++)
                 {
                     if (_chkUniformDegrees[i].Checked == true)
@@ -1968,6 +2183,13 @@ namespace CADacombs.Commands.Modeling.Curves
             else
             {
                 sb.Append("|U:off");
+            }
+
+            if ((_chkSpansToBeziers.Checked == true) || (_chkMakeUniform.Checked == true))
+            {
+                sb.Append("|NR:").Append(_chkConvertToNonrational.Checked == true ? '1' : '0')
+                  .Append(':').Append(_chkPreserveArcShaped.Checked == true ? '1' : '0')
+                  .Append(':').Append(_chkPreserveOtherConics.Checked == true ? '1' : '0');
             }
 
             sb.Append("|K:").Append(_dropKnotSplit.SelectedIndex);
@@ -2122,6 +2344,11 @@ namespace CADacombs.Commands.Modeling.Curves
                 bool smoothPrevInf = _chkSmoothPreventInflections.Checked ?? true;
                 bool smoothPresInt = _chkSmoothPreserveInternalCont.Checked ?? true;
                 int smoothMaxInt = _rbSmoothIntG3.Checked ? 3 : 2;
+                bool bezMatchInput = _chkBezierMatchInputDeg.Checked ?? false;
+                bool uniIncrSpans = _chkUniformIncreaseSpans.Checked ?? true;
+                bool convNonRat = _chkConvertToNonrational.Checked ?? true;
+                bool presArcs = _chkPreserveArcShaped.Checked ?? true;
+                bool presOtherConics = _chkPreserveOtherConics.Checked ?? true;
 
                 int curvesProcessed = 0;
                 foreach (var inputCurve in _inputCurves)
@@ -2163,7 +2390,12 @@ namespace CADacombs.Commands.Modeling.Curves
                         smoothMaxInt,
                         smoothOpenEnds,
                         uniformTargets,
-                        priorityMode
+                        priorityMode,
+                        bezMatchInput,
+                        uniIncrSpans,
+                        convNonRat,
+                        presArcs,
+                        presOtherConics
                     );
 
                     crvSw.Stop();
@@ -2189,7 +2421,8 @@ namespace CADacombs.Commands.Modeling.Curves
                     var outJoints = JointStats.Analyze(ResultCurves);
                     bool hasChanges = _baselineInStats.HasDifferences(outStats) ||
                                       _baselineInJoints.HasDifferences(outJoints) ||
-                                      MaxDeviation > RhinoMath.ZeroTolerance;
+                                      MaxDeviation > RhinoMath.ZeroTolerance ||
+                                      HasAnyStructuralDifference(_inputCurves, ResultCurves);
 
                     var newEntry = new PreviewCacheEntry
                     {
@@ -2235,6 +2468,48 @@ namespace CADacombs.Commands.Modeling.Curves
             RhinoDoc.ActiveDoc?.Views.Redraw();
 
             return success;
+        }
+
+        private static bool HasAnyStructuralDifference(IList<Curve> origList, IList<Curve> outList)
+        {
+            if (origList == null || outList == null || origList.Count != outList.Count)
+                return true;
+
+            for (int i = 0; i < origList.Count; i++)
+            {
+                if (HasCurveStructureDifference(origList[i], outList[i]))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool HasCurveStructureDifference(Curve a, Curve b)
+        {
+            if (ReferenceEquals(a, b)) return false;
+            if (a == null || b == null) return true;
+            if (a.GetType() != b.GetType()) return true;
+
+            if (a is PolyCurve pcA && b is PolyCurve pcB)
+            {
+                if (pcA.SegmentCount != pcB.SegmentCount) return true;
+                for (int i = 0; i < pcA.SegmentCount; i++)
+                {
+                    if (HasCurveStructureDifference(pcA.SegmentCurve(i), pcB.SegmentCurve(i)))
+                        return true;
+                }
+                return false;
+            }
+
+            if (a is NurbsCurve ncA && b is NurbsCurve ncB)
+            {
+                return ncA.Degree != ncB.Degree ||
+                       ncA.SpanCount != ncB.SpanCount ||
+                       ncA.Points.Count != ncB.Points.Count ||
+                       ncA.IsRational != ncB.IsRational ||
+                       UniformityChecker.IsUniform(ncA) != UniformityChecker.IsUniform(ncB);
+            }
+
+            return false;
         }
     }
 

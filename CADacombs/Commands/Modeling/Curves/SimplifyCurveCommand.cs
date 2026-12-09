@@ -24,7 +24,8 @@ namespace CADacombs.Commands.Modeling.Curves
         protected override Result RunCommand(RhinoDoc doc, RunMode mode)
         {
             SimplifyCrvOptions.Load(this.Settings);
-            EnsureOptionDefaults();
+            if (SimplifyCrvOptions.EnsureDefaultsAndSyncUnits(doc))
+                SimplifyCrvOptions.Save(this.Settings);
 
             if (mode == RunMode.Interactive)
             {
@@ -32,20 +33,6 @@ namespace CADacombs.Commands.Modeling.Curves
             }
 
             return RunScripted(doc);
-        }
-
-        private static void EnsureOptionDefaults()
-        {
-            if (SimplifyCrvOptions.DistanceTolerance < 0.0)
-                SimplifyCrvOptions.DistanceTolerance = SimplifyCrvOptions.GetDefaultDistTol();
-            if (SimplifyCrvOptions.MinKinkAngle < 0.0)
-                SimplifyCrvOptions.MinKinkAngle = 5.0;
-            if (SimplifyCrvOptions.LineDistanceTolerance < 0.0)
-                SimplifyCrvOptions.LineDistanceTolerance = SimplifyCrvOptions.GetDefaultLineTol();
-            if (SimplifyCrvOptions.ArcBulgeTolerance < 0.0)
-                SimplifyCrvOptions.ArcBulgeTolerance = SimplifyCrvOptions.GetDefaultArcBulgeTol();
-            if (SimplifyCrvOptions.MinSegmentLength < 0.0)
-                SimplifyCrvOptions.MinSegmentLength = SimplifyCrvOptions.GetDefaultMinSegLength();
         }
 
         private Result RunInteractive(RhinoDoc doc)
@@ -90,13 +77,19 @@ namespace CADacombs.Commands.Modeling.Curves
                 var optMinKink = new OptionDouble(SimplifyCrvOptions.MinKinkAngle);
                 var optPriority = new OptionToggle(SimplifyCrvOptions.PriorityMode == 1, "SimplerCurveTypes", "JointContinuity");
                 var optDeleteInput = new OptionToggle(SimplifyCrvOptions.DeleteInput, "No", "Yes");
+                var optDupAttrs = new OptionToggle(SimplifyCrvOptions.DuplicateAttributes, "No", "Yes");
                 var optDebug = new OptionToggle(SimplifyCrvDialog.PrintDebugLog, "No", "Yes");
 
                 go.AddOptionDouble("MaxDistDev", ref optDistTol);
+                int idxPresets = go.AddOption("DevTolPresets");
                 go.AddOptionDouble("MinSegLen", ref optMinSegLen);
                 go.AddOptionDouble("MinKink", ref optMinKink);
                 go.AddOptionToggle("Priority", ref optPriority);
                 go.AddOptionToggle("DeleteInput", ref optDeleteInput);
+                if (!SimplifyCrvOptions.DeleteInput)
+                {
+                    go.AddOptionToggle("DuplicateAttributes", ref optDupAttrs);
+                }
                 go.AddOptionToggle("Debug", ref optDebug);
                 int idxDialog = go.AddOption("Dialog");
 
@@ -106,7 +99,7 @@ namespace CADacombs.Commands.Modeling.Curves
                 {
                     double num = go.Number();
                     SimplifyCrvOptions.DistanceTolerance = num < 0.0
-                        ? SimplifyCrvOptions.GetDefaultDistTol()
+                        ? SimplifyCrvOptions.GetDefaultDistTol(doc)
                         : Math.Max(num, RhinoMath.ZeroTolerance);
                     SimplifyCrvOptions.Save(this.Settings);
                     continue;
@@ -120,7 +113,17 @@ namespace CADacombs.Commands.Modeling.Curves
                         return RunInteractive(doc);
                     }
 
-                    ApplyCliOptionValues(optDistTol, optMinSegLen, optMinKink, optPriority, optDeleteInput, optDebug);
+                    if (opt.Index == idxPresets)
+                    {
+                        if (CurveConvertUtils.RunDevTolPresetsMenu(doc, out double presetTol))
+                        {
+                            SimplifyCrvOptions.DistanceTolerance = presetTol;
+                            SimplifyCrvOptions.Save(this.Settings);
+                        }
+                        continue;
+                    }
+
+                    ApplyCliOptionValues(doc, optDistTol, optMinSegLen, optMinKink, optPriority, optDeleteInput, optDupAttrs, optDebug);
                     SimplifyCrvOptions.Save(this.Settings);
                     continue;
                 }
@@ -181,7 +184,12 @@ namespace CADacombs.Commands.Modeling.Curves
                         SimplifyCrvOptions.SmoothMaxInternalContinuity,
                         SimplifyCrvOptions.SmoothPreserveOpenEnds,
                         SimplifyCrvOptions.UniformTargetDegrees,
-                        SimplifyCrvOptions.PriorityMode
+                        SimplifyCrvOptions.PriorityMode,
+                        SimplifyCrvOptions.BezierMatchInputDegree,
+                        SimplifyCrvOptions.UniformIncreaseSpans,
+                        SimplifyCrvOptions.ConvertToNonrational,
+                        SimplifyCrvOptions.PreserveArcShapedCurves,
+                        SimplifyCrvOptions.PreserveOtherRationalConics
                     );
 
                     if (debugLog && crvSw != null)
@@ -197,7 +205,7 @@ namespace CADacombs.Commands.Modeling.Curves
                     if (resCrv != null && HasCurveChanged(inputCurve, resCrv, result.MaxDev))
                     {
                         maxDeviation = Math.Max(maxDeviation, result.MaxDev);
-                        if (CommitCurveResult(doc, validRefs[i], resCrv, SimplifyCrvOptions.DeleteInput))
+                        if (CommitCurveResult(doc, validRefs[i], resCrv, SimplifyCrvOptions.DeleteInput, SimplifyCrvOptions.DuplicateAttributes))
                             outputCount++;
                     }
 
@@ -257,7 +265,7 @@ namespace CADacombs.Commands.Modeling.Curves
                 if (i < dialog.ResultCurves.Count && dialog.ResultCurves[i] != null)
                 {
                     Curve resCrv = dialog.ResultCurves[i];
-                    if (CommitCurveResult(doc, validRefs[i], resCrv, dialog.DeleteInput))
+                    if (CommitCurveResult(doc, validRefs[i], resCrv, dialog.DeleteInput, dialog.DuplicateAttributes))
                         outputCount++;
 
                     if (!inputCurves.Contains(resCrv))
@@ -276,19 +284,21 @@ namespace CADacombs.Commands.Modeling.Curves
         }
 
         private static void ApplyCliOptionValues(
+            RhinoDoc doc,
             OptionDouble optDistTol,
             OptionDouble optMinSegLen,
             OptionDouble optMinKink,
             OptionToggle optPriority,
             OptionToggle optDeleteInput,
+            OptionToggle optDupAttrs,
             OptionToggle optDebug)
         {
             SimplifyCrvOptions.DistanceTolerance = optDistTol.CurrentValue < 0.0
-                ? SimplifyCrvOptions.GetDefaultDistTol()
+                ? SimplifyCrvOptions.GetDefaultDistTol(doc)
                 : Math.Max(optDistTol.CurrentValue, RhinoMath.ZeroTolerance);
 
             SimplifyCrvOptions.MinSegmentLength = optMinSegLen.CurrentValue < 0.0
-                ? SimplifyCrvOptions.GetDefaultMinSegLength()
+                ? SimplifyCrvOptions.GetDefaultMinSegLength(doc)
                 : Math.Max(optMinSegLen.CurrentValue, RhinoMath.ZeroTolerance);
 
             SimplifyCrvOptions.MinKinkAngle = optMinKink.CurrentValue < 0.0
@@ -297,6 +307,7 @@ namespace CADacombs.Commands.Modeling.Curves
 
             SimplifyCrvOptions.PriorityMode = optPriority.CurrentValue ? 1 : 0;
             SimplifyCrvOptions.DeleteInput = optDeleteInput.CurrentValue;
+            SimplifyCrvOptions.DuplicateAttributes = optDupAttrs.CurrentValue;
             SimplifyCrvDialog.PrintDebugLog = optDebug.CurrentValue;
         }
 
@@ -317,7 +328,7 @@ namespace CADacombs.Commands.Modeling.Curves
             }
         }
 
-        private static bool CommitCurveResult(RhinoDoc doc, ObjRef objRef, Curve resCrv, bool deleteInput)
+        private static bool CommitCurveResult(RhinoDoc doc, ObjRef objRef, Curve resCrv, bool deleteInput, bool duplicateAttributes)
         {
             if (deleteInput)
             {
@@ -329,7 +340,18 @@ namespace CADacombs.Commands.Modeling.Curves
             }
             else
             {
-                Guid addedId = doc.Objects.AddCurve(resCrv);
+                ObjectAttributes attrs;
+                if (duplicateAttributes && objRef.Object()?.Attributes != null)
+                {
+                    attrs = objRef.Object().Attributes.Duplicate();
+                }
+                else
+                {
+                    attrs = doc.CreateDefaultAttributes();
+                    attrs.LayerIndex = doc.Layers.CurrentLayerIndex;
+                }
+
+                Guid addedId = doc.Objects.AddCurve(resCrv, attrs);
                 if (addedId != Guid.Empty)
                 {
                     doc.Objects.Select(addedId);

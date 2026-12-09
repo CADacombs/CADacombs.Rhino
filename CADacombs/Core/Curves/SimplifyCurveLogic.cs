@@ -62,10 +62,15 @@ namespace CADacombs.Core.Curves
                 SimplifyCrvOptions.SmoothMaxInternalContinuity,
                 SimplifyCrvOptions.SmoothPreserveOpenEnds,
                 SimplifyCrvOptions.UniformTargetDegrees,
-                SimplifyCrvOptions.PriorityMode);
+                SimplifyCrvOptions.PriorityMode,
+                SimplifyCrvOptions.BezierMatchInputDegree,
+                SimplifyCrvOptions.UniformIncreaseSpans,
+                SimplifyCrvOptions.ConvertToNonrational,
+                SimplifyCrvOptions.PreserveArcShapedCurves,
+                SimplifyCrvOptions.PreserveOtherRationalConics);
         }
 
-        // Full pipeline entry point (priorityMode: 0 = Simpler curve types, 1 = Joint continuity; -1 = use SimplifyCrvOptions.PriorityMode)
+        // Backward-compatible 25-parameter overload (kept intact for existing reflection test binders)
         public static (Curve ResultCurve, int OriginalSegments, int NewSegments, double MaxDev) ExecutePipeline(
             Curve inputCurve,
             double distTol,
@@ -92,6 +97,72 @@ namespace CADacombs.Core.Curves
             int smoothPreserveOpenEnds = 2,
             List<int> uniformTargetDegrees = null,
             int priorityMode = -1)
+        {
+            return ExecutePipeline(
+                inputCurve,
+                distTol,
+                minKinkAngleDeg,
+                lineTol,
+                arcBulgeTol,
+                minSegLen,
+                doSpansToLines,
+                doSpansToArcs,
+                doSmoothJoints,
+                smoothJointsMode,
+                doSpansToBeziers,
+                targetDegrees,
+                doMakeUniform,
+                knotSplitMode,
+                doPolylineOutput,
+                smoothLineMode,
+                smoothArcMode,
+                smoothNurbsMode,
+                smoothIncrAsNeeded,
+                smoothPreventExtraInflections,
+                smoothPreserveInternalContinuity,
+                smoothMaxInternalContinuity,
+                smoothPreserveOpenEnds,
+                uniformTargetDegrees,
+                priorityMode,
+                SimplifyCrvOptions.BezierMatchInputDegree,
+                SimplifyCrvOptions.UniformIncreaseSpans,
+                SimplifyCrvOptions.ConvertToNonrational,
+                SimplifyCrvOptions.PreserveArcShapedCurves,
+                SimplifyCrvOptions.PreserveOtherRationalConics);
+        }
+
+        // Full 30-parameter pipeline entry point (priorityMode: 0 = Simpler curve types, 1 = Joint continuity; -1 = use SimplifyCrvOptions.PriorityMode)
+        public static (Curve ResultCurve, int OriginalSegments, int NewSegments, double MaxDev) ExecutePipeline(
+            Curve inputCurve,
+            double distTol,
+            double minKinkAngleDeg,
+            double lineTol,
+            double arcBulgeTol,
+            double minSegLen,
+            bool doSpansToLines,
+            bool doSpansToArcs,
+            bool doSmoothJoints,
+            int smoothJointsMode,
+            bool doSpansToBeziers,
+            List<int> targetDegrees,
+            bool doMakeUniform,
+            int knotSplitMode,
+            bool doPolylineOutput,
+            int smoothLineMode,
+            int smoothArcMode,
+            int smoothNurbsMode,
+            int smoothIncrAsNeeded,
+            bool smoothPreventExtraInflections,
+            bool smoothPreserveInternalContinuity,
+            int smoothMaxInternalContinuity,
+            int smoothPreserveOpenEnds,
+            List<int> uniformTargetDegrees,
+            int priorityMode,
+            bool bezierMatchInputDegree,
+            bool uniformIncreaseSpans,
+            bool convertToNonrational,
+            bool preserveArcShapedCurves,
+            bool preserveOtherRationalConics)
         {
             if (inputCurve == null) return (null, 0, 0, 0.0);
 
@@ -129,8 +200,17 @@ namespace CADacombs.Core.Curves
 
             SpanConversionUtils.CurveEvaluator lineEval = c =>
             {
-                var evalRes = ConvertToLineLogic.GetLineCurve(c, lineTol, lineTol, 0.0);
-                return (evalRes.lineCurve, evalRes.deviation, evalRes.log);
+                bool savedTolByRatio = ConvertToLineOptions.TolByRatio;
+                ConvertToLineOptions.TolByRatio = false;
+                try
+                {
+                    var evalRes = ConvertToLineLogic.GetLineCurve(c, Math.Min(docAbsTol, lineTol), lineTol, 0.0);
+                    return (evalRes.lineCurve, evalRes.deviation, evalRes.log);
+                }
+                finally
+                {
+                    ConvertToLineOptions.TolByRatio = savedTolByRatio;
+                }
             };
 
             SpanConversionUtils.CurveEvaluator arcEval = c =>
@@ -468,7 +548,7 @@ namespace CADacombs.Core.Curves
                 {
                     ApplyStepIfValid(c => ProcessSpans(
                         c, lineEval, cv => cv is LineCurve || cv is PolylineCurve,
-                        ConvertToLineOptions.TolByRatio, ConvertToLineOptions.TolRatio, lineTol, minSegLen, 0.0, false, 0).Curve);
+                        false, 0.0, lineTol, minSegLen, 0.0, false, 0).Curve);
                 }
 
                 // 2. CONVERT SPANS TO ARCS
@@ -485,33 +565,56 @@ namespace CADacombs.Core.Curves
                     ApplyExactSplitStep(1);
                 }
 
-                // 4. CONVERT SECTIONS TO BEZIERS (lowest enabled degree within distTol)
-                int maxBezDegBefore = GetMaxBezierDegree(currentCurve);
-                if (doSpansToBeziers && targetDegrees != null && targetDegrees.Count > 0)
+                // 4. CONVERT SECTIONS TO BEZIERS (lowest enabled degree within distTol, or matching input degree)
+                bool hasBezierTargets = bezierMatchInputDegree || (targetDegrees != null && targetDegrees.Count > 0);
+                Func<Curve, bool> skipBezierCurve = cv =>
+                    cv is LineCurve ||
+                    cv is PolylineCurve ||
+                    cv is ArcCurve ||
+                    IsProtectedConicOrArcSpan(cv, preserveArcShapedCurves, preserveOtherRationalConics);
+
+                int maxBezDegBefore = GetMaxBezierDegree(currentCurve, convertToNonrational);
+                if (doSpansToBeziers && hasBezierTargets)
                 {
                     SpanConversionUtils.CurveEvaluator bezierEval = span =>
                     {
+                        if (IsProtectedConicOrArcSpan(span, preserveArcShapedCurves, preserveOtherRationalConics))
+                            return (null, 0.0, "Skipped protected arc or rational conic span.");
+
                         var evalRes = ConvertToBezierLogic.TryConvert(
                             span, targetDegrees, true, distTol,
-                            KnotRemovalUtils.PreserveEndType.Tangency, true,
-                            true, true, true, true, true, false);
+                            KnotRemovalUtils.PreserveEndType.Tangency, convertToNonrational,
+                            includeLines: true, includeArcs: !preserveArcShapedCurves, includeOtherConical: true,
+                            includeRational: true, includeBeziers: true, debug: false,
+                            matchInputDegree: bezierMatchInputDegree);
                         return (evalRes.Bezier, evalRes.Deviation, evalRes.Log);
                     };
 
                     ApplyStepIfValid(c => ProcessSpans(
-                        c, bezierEval, cv => cv is LineCurve || cv is PolylineCurve || cv is ArcCurve,
+                        c, bezierEval, skipBezierCurve,
                         false, 0.0, distTol, minSegLen, 0.0, true, knotSplitMode).Curve);
                 }
-                int maxBezDegAfter = GetMaxBezierDegree(currentCurve);
+                int maxBezDegAfter = GetMaxBezierDegree(currentCurve, convertToNonrational);
                 bool bezierDegreeWasReduced = maxBezDegBefore > 0 && maxBezDegAfter > 0 && maxBezDegAfter < maxBezDegBefore;
 
                 // 5. MAKE UNIFORM
                 if (doMakeUniform && effUniformDegrees != null && effUniformDegrees.Count > 0)
                 {
+                    Func<Curve, bool> skipUniformCurve = cv =>
+                        cv is LineCurve ||
+                        cv is PolylineCurve ||
+                        cv is ArcCurve ||
+                        IsProtectedConicOrArcSpan(cv, preserveArcShapedCurves, preserveOtherRationalConics) ||
+                        (cv is NurbsCurve n && n.SpanCount == 1 && (!convertToNonrational || !n.IsRational));
+
                     SpanConversionUtils.CurveEvaluator uniformEval = span =>
                     {
+                        if (skipUniformCurve(span))
+                            return (null, 0.0, "Skipped primitive, protected conic, or single-span Bezier.");
+
                         var evalRes = ConvertToUniformCurveLogic.TryMakeUniform(
-                            span, effUniformDegrees, true, distTol, true, false);
+                            span, effUniformDegrees, true, distTol, true, false,
+                            convertToNonrational, uniformIncreaseSpans, 48);
                         if (evalRes.UniformCurve != null && span.IsClosed &&
                             HasClosedSeamHardKink(span, minKinkAngleDeg) &&
                             !HasClosedSeamHardKink(evalRes.UniformCurve, minKinkAngleDeg))
@@ -523,9 +626,7 @@ namespace CADacombs.Core.Curves
                     };
 
                     ApplyStepIfValid(c => ProcessSpans(
-                        c, uniformEval,
-                        cv => cv is LineCurve || cv is PolylineCurve || cv is ArcCurve ||
-                              (cv is NurbsCurve n && n.SpanCount == 1 && !n.IsRational),
+                        c, uniformEval, skipUniformCurve,
                         false, 0.0, distTol, minSegLen, 0.0, true, knotSplitMode).Curve);
                 }
 
@@ -533,7 +634,7 @@ namespace CADacombs.Core.Curves
                 if (doSmoothJoints)
                 {
                     IEnumerable<int> allowedBez = null;
-                    if (doSpansToBeziers && targetDegrees != null)
+                    if (doSpansToBeziers && !bezierMatchInputDegree && targetDegrees != null && targetDegrees.Count > 0)
                     {
                         allowedBez = (bezierDegreeWasReduced && smoothJointsMode <= 1)
                             ? targetDegrees.Where(d => d <= maxBezDegAfter).ToList()
@@ -562,7 +663,9 @@ namespace CADacombs.Core.Curves
                 // ==================================================================
                 // MODE 1: PRIORITIZE JOINT CONTINUITY
                 // ==================================================================
-                IEnumerable<int> allowedBez = (doSpansToBeziers && targetDegrees != null) ? targetDegrees : null;
+                IEnumerable<int> allowedBez = (doSpansToBeziers && !bezierMatchInputDegree && targetDegrees != null && targetDegrees.Count > 0)
+                    ? targetDegrees
+                    : null;
                 IEnumerable<int> allowedUni = (doMakeUniform && effUniformDegrees != null) ? effUniformDegrees : null;
 
                 // 1. SPLIT GEOMETRIC KINKS FIRST
@@ -586,7 +689,7 @@ namespace CADacombs.Core.Curves
                     {
                         Curve lineRaw = ProcessSpans(
                             preAnalyticSeed, lineEval, cv => cv is LineCurve || cv is PolylineCurve,
-                            ConvertToLineOptions.TolByRatio, ConvertToLineOptions.TolRatio, lineTol, minSegLen, 0.0, false, 0).Curve;
+                            false, 0.0, lineTol, minSegLen, 0.0, false, 0).Curve;
 
                         if (lineRaw != null && !ReferenceEquals(lineRaw, preAnalyticSeed))
                         {
@@ -624,7 +727,7 @@ namespace CADacombs.Core.Curves
                         {
                             var runs = CollectConvertiblePolyCurveRuns(
                                 lineSeedPc, lineEval, cv => cv is LineCurve || cv is PolylineCurve,
-                                ConvertToLineOptions.TolByRatio, ConvertToLineOptions.TolRatio, lineTol,
+                                false, 0.0, lineTol,
                                 false, 0, docAbsTol, minKinkAngleDeg);
 
                             if (runs.Count >= 2)
@@ -648,7 +751,7 @@ namespace CADacombs.Core.Curves
 
                                         Curve convSub = ProcessSpans(
                                             subPc, lineEval, cv => cv is LineCurve || cv is PolylineCurve,
-                                            ConvertToLineOptions.TolByRatio, ConvertToLineOptions.TolRatio, lineTol, minSegLen, 0.0, false, 0).Curve;
+                                            false, 0.0, lineTol, minSegLen, 0.0, false, 0).Curve;
 
                                         if (convSub == null || ReferenceEquals(convSub, subPc))
                                         {
@@ -861,13 +964,22 @@ namespace CADacombs.Core.Curves
                     }
 
                     // 5. CONTINUITY-PRESERVING BEZIERS
-                    if (doSpansToBeziers && targetDegrees != null && targetDegrees.Count > 0)
+                    bool hasBezierTargets = bezierMatchInputDegree || (targetDegrees != null && targetDegrees.Count > 0);
+                    if (doSpansToBeziers && hasBezierTargets)
                     {
                         double jointLookupTol = Math.Max(1e-4, 2.0 * docAbsTol);
                         List<Point3d> g2Pts = CollectHighContinuityPoints(currentCurve, docAbsTol);
+                        Func<Curve, bool> skipBezierCurve = cv =>
+                            cv is LineCurve ||
+                            cv is PolylineCurve ||
+                            cv is ArcCurve ||
+                            IsProtectedConicOrArcSpan(cv, preserveArcShapedCurves, preserveOtherRationalConics);
 
                         SpanConversionUtils.CurveEvaluator bezierEval = span =>
                         {
+                            if (IsProtectedConicOrArcSpan(span, preserveArcShapedCurves, preserveOtherRationalConics))
+                                return (null, 0.0, "Skipped protected arc or rational conic span.");
+
                             bool needCurv = HasNearbyPoint(g2Pts, span.PointAtStart, jointLookupTol) ||
                                             HasNearbyPoint(g2Pts, span.PointAtEnd, jointLookupTol);
                             var preserveType = needCurv
@@ -876,8 +988,10 @@ namespace CADacombs.Core.Curves
 
                             var evalRes = ConvertToBezierLogic.TryConvert(
                                 span, targetDegrees, true, distTol,
-                                preserveType, true,
-                                true, true, true, true, true, false);
+                                preserveType, convertToNonrational,
+                                includeLines: true, includeArcs: !preserveArcShapedCurves, includeOtherConical: true,
+                                includeRational: true, includeBeziers: true, debug: false,
+                                matchInputDegree: bezierMatchInputDegree);
                             return (evalRes.Bezier, evalRes.Deviation, evalRes.Log);
                         };
 
@@ -885,10 +999,10 @@ namespace CADacombs.Core.Curves
                             ref currentCurve, ref baselineRef, ref baselineTiers, ref anyGeometricChange,
                             inputCurve, distTol, docAbsTol,
                             c => ProcessSpans(
-                                c, bezierEval, cv => cv is LineCurve || cv is PolylineCurve || cv is ArcCurve,
+                                c, bezierEval, skipBezierCurve,
                                 false, 0.0, distTol, minSegLen, 0.0, true, knotSplitMode).Curve,
                             bezierEval,
-                            cv => cv is LineCurve || cv is PolylineCurve || cv is ArcCurve,
+                            skipBezierCurve,
                             minSegLen);
                     }
 
@@ -897,13 +1011,23 @@ namespace CADacombs.Core.Curves
                     {
                         double jointLookupTol = Math.Max(1e-4, 2.0 * docAbsTol);
                         List<Point3d> g2Pts = CollectHighContinuityPoints(currentCurve, docAbsTol);
+                        Func<Curve, bool> skipUniformCurve = cv =>
+                            cv is LineCurve ||
+                            cv is PolylineCurve ||
+                            cv is ArcCurve ||
+                            IsProtectedConicOrArcSpan(cv, preserveArcShapedCurves, preserveOtherRationalConics) ||
+                            (cv is NurbsCurve n && n.SpanCount == 1 && (!convertToNonrational || !n.IsRational));
 
                         SpanConversionUtils.CurveEvaluator uniformEval = span =>
                         {
+                            if (skipUniformCurve(span))
+                                return (null, 0.0, "Skipped primitive, protected conic, or single-span Bezier.");
+
                             bool needCurv = HasNearbyPoint(g2Pts, span.PointAtStart, jointLookupTol) ||
                                             HasNearbyPoint(g2Pts, span.PointAtEnd, jointLookupTol);
                             var evalRes = ConvertToUniformCurveLogic.TryMakeUniform(
-                                span, effUniformDegrees, true, distTol, true, needCurv);
+                                span, effUniformDegrees, true, distTol, true, needCurv,
+                                convertToNonrational, uniformIncreaseSpans, 48);
                             if (evalRes.UniformCurve != null && span.IsClosed &&
                                 HasClosedSeamHardKink(span, minKinkAngleDeg) &&
                                 !HasClosedSeamHardKink(evalRes.UniformCurve, minKinkAngleDeg))
@@ -918,13 +1042,10 @@ namespace CADacombs.Core.Curves
                             ref currentCurve, ref baselineRef, ref baselineTiers, ref anyGeometricChange,
                             inputCurve, distTol, docAbsTol,
                             c => ProcessSpans(
-                                c, uniformEval,
-                                cv => cv is LineCurve || cv is PolylineCurve || cv is ArcCurve ||
-                                      (cv is NurbsCurve n && n.SpanCount == 1 && !n.IsRational),
+                                c, uniformEval, skipUniformCurve,
                                 false, 0.0, distTol, minSegLen, 0.0, true, knotSplitMode).Curve,
                             uniformEval,
-                            cv => cv is LineCurve || cv is PolylineCurve || cv is ArcCurve ||
-                                  (cv is NurbsCurve n && n.SpanCount == 1 && !n.IsRational),
+                            skipUniformCurve,
                             minSegLen);
                     }
                 }
@@ -1096,7 +1217,33 @@ namespace CADacombs.Core.Curves
             return pc.Append(seg);
         }
 
-        private static int GetMaxBezierDegree(Curve crv)
+        private static bool IsProtectedConicOrArcSpan(
+            Curve span,
+            bool preserveArcShapedCurves,
+            bool preserveOtherRationalConics)
+        {
+            if (span == null || span is LineCurve || span is PolylineCurve)
+                return false;
+
+            if (span is ArcCurve)
+                return true;
+
+            if (preserveArcShapedCurves && span.IsArc(RhinoMath.ZeroTolerance))
+                return true;
+
+            if (preserveOtherRationalConics &&
+                span is NurbsCurve nc &&
+                nc.IsRational &&
+                !span.IsArc(RhinoMath.ZeroTolerance) &&
+                ConvertToBezierLogic.IsRationalConic(nc))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static int GetMaxBezierDegree(Curve crv, bool requireNonRational = true)
         {
             if (crv == null) return 0;
             int maxDeg = 0;
@@ -1105,11 +1252,11 @@ namespace CADacombs.Core.Curves
                 for (int i = 0; i < pc.SegmentCount; i++)
                 {
                     Curve s = pc.SegmentCurve(i);
-                    if (s is NurbsCurve snc && snc.SpanCount == 1 && !snc.IsRational && snc.Degree > maxDeg)
+                    if (s is NurbsCurve snc && snc.SpanCount == 1 && (!requireNonRational || !snc.IsRational) && snc.Degree > maxDeg)
                         maxDeg = snc.Degree;
                 }
             }
-            else if (crv is NurbsCurve nc && nc.SpanCount == 1 && !nc.IsRational)
+            else if (crv is NurbsCurve nc && nc.SpanCount == 1 && (!requireNonRational || !nc.IsRational))
             {
                 maxDeg = nc.Degree;
             }

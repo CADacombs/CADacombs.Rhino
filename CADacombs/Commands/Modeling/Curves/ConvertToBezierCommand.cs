@@ -25,6 +25,7 @@ namespace CADacombs.Commands.Modeling.Curves
         private double _devTol = -1.0;
         private UnitSystem _lastUnitSystem = UnitSystem.Unset;
         private double _lastMetersPerUnit = 0.0;
+        private bool _matchInputDegree = false;
         private string _targetDegreesString = "235";
         private bool _convertToNonrational = true;
         private bool _polycurveModeSegments = true;
@@ -57,8 +58,9 @@ namespace CADacombs.Commands.Modeling.Curves
                 go.SetCommandPrompt("Select curves to convert to Bezier");
                 go.GeometryFilter = ObjectType.Curve;
                 go.GroupSelect = true;
-                go.SubObjectSelect = false;
                 go.EnablePreSelect(true, true);
+                go.AlreadySelectedObjectSelect = true;
+                go.DeselectAllBeforePostSelect = false;
                 go.EnableClearObjectsOnEntry(false);
                 go.EnableUnselectObjectsOnExit(false);
                 go.AcceptNumber(true, true);
@@ -66,6 +68,7 @@ namespace CADacombs.Commands.Modeling.Curves
                 string[] preserveEndNames = new[] { "Position", "Tangency", "Curvature" };
                 OptionToggle optLimitDev = new OptionToggle(_limitDev, "No", "Yes");
                 OptionDouble optDevTol = new OptionDouble(_devTol);
+                OptionToggle optMatchDeg = new OptionToggle(_matchInputDegree, "No", "Yes");
                 OptionToggle optNonrational = new OptionToggle(_convertToNonrational, "No", "Yes");
                 OptionToggle optPolycurveMode = new OptionToggle(_polycurveModeSegments, "Whole", "Segments");
                 OptionToggle optDelete = new OptionToggle(_deleteInput, "No", "Yes");
@@ -86,7 +89,14 @@ namespace CADacombs.Commands.Modeling.Curves
                         idxPresets = go.AddOption("DevTolPresets");
                     }
 
-                    int idxTarget = go.AddOption("TargetDegrees", _targetDegreesString);
+                    int idxMatchDeg = go.AddOptionToggle("MatchInputDegree", ref optMatchDeg);
+
+                    int idxTarget = -1;
+                    if (!_matchInputDegree)
+                    {
+                        idxTarget = go.AddOption("TargetDegrees", _targetDegreesString);
+                    }
+
                     int idxNonrational = go.AddOptionToggle("ConvertToNonrational", ref optNonrational);
                     int idxPolycurveMode = go.AddOptionToggle("PolycurveMode", ref optPolycurveMode);
                     int idxInclude = go.AddOption("ObjectFilter");
@@ -145,6 +155,7 @@ namespace CADacombs.Commands.Modeling.Curves
                                 optDevTol.CurrentValue = presetTol;
                             }
                         }
+                        else if (opt.Index == idxMatchDeg) _matchInputDegree = optMatchDeg.CurrentValue;
                         else if (opt.Index == idxNonrational) _convertToNonrational = optNonrational.CurrentValue;
                         else if (opt.Index == idxPolycurveMode) _polycurveModeSegments = optPolycurveMode.CurrentValue;
                         else if (opt.Index == idxDelete) _deleteInput = optDelete.CurrentValue;
@@ -175,111 +186,149 @@ namespace CADacombs.Commands.Modeling.Curves
                 }
             }
 
+            int activeMinDeg = _preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature ? 5 : 2;
+            List<int> targets = _matchInputDegree
+                ? null
+                : ConvertToBezierLogic.ParseDegreesString(_targetDegreesString, activeMinDeg);
+
+            if (!_matchInputDegree && (targets == null || targets.Count == 0))
+                return Result.Cancel;
+
             int processedCount = 0;
             int convertedPolySegCount = 0;
             List<Guid> newObjectIds = new List<Guid>();
             List<double> successDevs = new List<double>();
             List<double> failedDevs = new List<double>();
-
-            int activeMinDeg = _preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature ? 5 : 2;
-            List<int> targets = ConvertToBezierLogic.ParseDegreesString(_targetDegreesString, activeMinDeg);
-
-            if (targets.Count == 0) return Result.Cancel;
+            var convertedDegrees = new SortedSet<int>();
+            double closeTol = Math.Max(CurveConvertUtils.GetDocAbsTol(doc), 1e-6);
 
             foreach (var objRef in objRefs)
             {
-                Curve crv = objRef.Curve();
+                bool isBrepEdge = objRef.Edge() != null ||
+                                  objRef.GeometryComponentIndex.ComponentIndexType == ComponentIndexType.BrepEdge;
+
+                Curve crv = null;
+                bool ownsCrv = false;
+                if (objRef.Edge() != null)
+                {
+                    crv = objRef.Edge().DuplicateCurve();
+                    ownsCrv = true;
+                }
+                else if (objRef.Geometry() is BrepEdge geomEdge)
+                {
+                    crv = geomEdge.DuplicateCurve();
+                    ownsCrv = true;
+                }
+                else
+                {
+                    crv = objRef.Curve();
+                }
+
                 if (crv == null) continue;
 
-                if (_polycurveModeSegments && crv is PolyCurve pc)
+                try
                 {
-                    var leafSegs = CurveConvertUtils.CollectUnnestedSegments(pc);
-                    var outSegs = new List<Curve>(leafSegs.Count);
-                    var segSuccessDevs = new List<double>();
-                    int segConverted = 0;
-
-                    try
+                    if (_polycurveModeSegments && crv is PolyCurve pc)
                     {
-                        for (int s = 0; s < leafSegs.Count; s++)
+                        var leafSegs = CurveConvertUtils.CollectUnnestedSegments(pc);
+                        var outSegs = new List<Curve>(leafSegs.Count);
+                        var segSuccessDevs = new List<double>();
+                        var segDegrees = new List<int>();
+                        int segConverted = 0;
+
+                        try
                         {
-                            Curve seg = leafSegs[s];
-                            leafSegs[s] = null;
-
-                            var segResult = ConvertToBezierLogic.TryConvertDetailed(
-                                seg, targets, _limitDev, _devTol, _preserveEnds, _convertToNonrational,
-                                _includeLines, _includeArcs, _includeOtherConical, _includeRational, _includeBeziers, _debug);
-
-                            if (_debug && !string.IsNullOrEmpty(segResult.Log))
+                            for (int s = 0; s < leafSegs.Count; s++)
                             {
-                                RhinoApp.WriteLine($"--- Debug Log for Curve {objRef.ObjectId} Segment {s + 1} ---");
-                                RhinoApp.WriteLine(segResult.Log);
+                                Curve seg = leafSegs[s];
+                                leafSegs[s] = null;
+
+                                var segResult = ConvertToBezierLogic.TryConvertDetailed(
+                                    seg, targets, _limitDev, _devTol, _preserveEnds, _convertToNonrational,
+                                    _includeLines, _includeArcs, _includeOtherConical, _includeRational, _includeBeziers,
+                                    _debug, _matchInputDegree);
+
+                                if (_debug && !string.IsNullOrEmpty(segResult.Log))
+                                {
+                                    RhinoApp.WriteLine($"--- Debug Log for Curve {objRef.ObjectId} Segment {s + 1} ---");
+                                    RhinoApp.WriteLine(segResult.Log);
+                                }
+
+                                if (segResult.Bezier != null)
+                                {
+                                    segDegrees.Add(segResult.Bezier.Degree);
+                                    outSegs.Add(segResult.Bezier);
+                                    seg.Dispose();
+                                    segSuccessDevs.Add(segResult.Deviation);
+                                    segConverted++;
+                                }
+                                else
+                                {
+                                    outSegs.Add(seg);
+                                    if (!segResult.WasSkipped && segResult.Deviation > 0.0)
+                                        failedDevs.Add(segResult.Deviation);
+                                }
                             }
 
-                            if (segResult.Bezier != null)
+                            if (segConverted == 0)
+                                continue;
+
+                            using (PolyCurve outPoly = CurveConvertUtils.BuildFlatPolyCurve(outSegs, pc.IsClosed, closeTol))
                             {
-                                outSegs.Add(segResult.Bezier);
-                                seg.Dispose();
-                                segSuccessDevs.Add(segResult.Deviation);
-                                segConverted++;
-                            }
-                            else
-                            {
-                                outSegs.Add(seg);
-                                if (!segResult.WasSkipped && segResult.Deviation > 0.0)
-                                    failedDevs.Add(segResult.Deviation);
+                                if (outPoly != null && CommitCurve(doc, objRef, outPoly, isBrepEdge, newObjectIds))
+                                {
+                                    processedCount++;
+                                    convertedPolySegCount += segConverted;
+                                    successDevs.AddRange(segSuccessDevs);
+                                    foreach (int d in segDegrees) convertedDegrees.Add(d);
+                                }
                             }
                         }
-
-                        if (segConverted == 0)
-                            continue;
-
-                        using (PolyCurve outPoly = CurveConvertUtils.BuildFlatPolyCurve(outSegs))
+                        finally
                         {
-                            if (outPoly != null && CommitCurve(doc, objRef, outPoly, newObjectIds))
+                            CurveConvertUtils.DisposeAll(leafSegs);
+                            CurveConvertUtils.DisposeAll(outSegs);
+                        }
+
+                        continue;
+                    }
+
+                    var result = ConvertToBezierLogic.TryConvertDetailed(
+                        crv, targets, _limitDev, _devTol, _preserveEnds, _convertToNonrational,
+                        _includeLines, _includeArcs, _includeOtherConical, _includeRational, _includeBeziers,
+                        _debug, _matchInputDegree);
+
+                    if (_debug && !string.IsNullOrEmpty(result.Log))
+                    {
+                        RhinoApp.WriteLine($"--- Debug Log for Curve {objRef.ObjectId} ---");
+                        RhinoApp.WriteLine(result.Log);
+                    }
+
+                    if (result.Bezier != null)
+                    {
+                        try
+                        {
+                            int outDeg = result.Bezier.Degree;
+                            if (CommitCurve(doc, objRef, result.Bezier, isBrepEdge, newObjectIds))
                             {
                                 processedCount++;
-                                convertedPolySegCount += segConverted;
-                                successDevs.AddRange(segSuccessDevs);
+                                successDevs.Add(result.Deviation);
+                                convertedDegrees.Add(outDeg);
                             }
                         }
-                    }
-                    finally
-                    {
-                        CurveConvertUtils.DisposeAll(leafSegs);
-                        CurveConvertUtils.DisposeAll(outSegs);
-                    }
-
-                    continue;
-                }
-
-                var result = ConvertToBezierLogic.TryConvertDetailed(
-                    crv, targets, _limitDev, _devTol, _preserveEnds, _convertToNonrational,
-                    _includeLines, _includeArcs, _includeOtherConical, _includeRational, _includeBeziers, _debug);
-
-                if (_debug && !string.IsNullOrEmpty(result.Log))
-                {
-                    RhinoApp.WriteLine($"--- Debug Log for Curve {objRef.ObjectId} ---");
-                    RhinoApp.WriteLine(result.Log);
-                }
-
-                if (result.Bezier != null)
-                {
-                    try
-                    {
-                        if (CommitCurve(doc, objRef, result.Bezier, newObjectIds))
+                        finally
                         {
-                            processedCount++;
-                            successDevs.Add(result.Deviation);
+                            result.Bezier.Dispose();
                         }
                     }
-                    finally
+                    else if (!result.WasSkipped && result.Deviation > 0.0)
                     {
-                        result.Bezier.Dispose();
+                        failedDevs.Add(result.Deviation);
                     }
                 }
-                else if (!result.WasSkipped && result.Deviation > 0.0)
+                finally
                 {
-                    failedDevs.Add(result.Deviation);
+                    if (ownsCrv) crv.Dispose();
                 }
             }
 
@@ -287,7 +336,23 @@ namespace CADacombs.Commands.Modeling.Curves
             if (processedCount > 0)
             {
                 string segNote = convertedPolySegCount > 0 ? $" ({convertedPolySegCount} polycurve segment(s) converted)" : string.Empty;
-                RhinoApp.WriteLine($"Successfully converted {processedCount} curve(s) to Bezier{segNote}.");
+                if (processedCount == 1 && convertedPolySegCount == 0 && convertedDegrees.Count == 1)
+                {
+                    RhinoApp.WriteLine($"Successfully converted curve to degree-{convertedDegrees.First()} Bezier.");
+                }
+                else if (convertedDegrees.Count == 1)
+                {
+                    RhinoApp.WriteLine($"Successfully converted {processedCount} curve(s) to degree-{convertedDegrees.First()} Bezier{segNote}.");
+                }
+                else if (convertedDegrees.Count > 1)
+                {
+                    RhinoApp.WriteLine($"Successfully converted {processedCount} curve(s) to Bezier (degrees {string.Join(", ", convertedDegrees)}){segNote}.");
+                }
+                else
+                {
+                    RhinoApp.WriteLine($"Successfully converted {processedCount} curve(s) to Bezier{segNote}.");
+                }
+
                 if (successDevs.Count == 1)
                     RhinoApp.WriteLine($"Max deviation: {FormatUtils.FormatForReport(successDevs[0], prec)}");
                 else if (successDevs.Count > 1)
@@ -303,7 +368,7 @@ namespace CADacombs.Commands.Modeling.Curves
             else if (failedDevs.Count > 1)
                 RhinoApp.WriteLine($"[{failedDevs.Count}] Deviations needed to convert: {FormatUtils.FormatForReport(failedDevs.Min(), prec)} to {FormatUtils.FormatForReport(failedDevs.Max(), prec)}");
 
-            if (!_deleteInput && newObjectIds.Count > 0)
+            if (newObjectIds.Count > 0)
             {
                 doc.Objects.UnselectAll();
                 foreach (Guid id in newObjectIds) doc.Objects.Select(id);
@@ -313,9 +378,9 @@ namespace CADacombs.Commands.Modeling.Curves
             return Result.Success;
         }
 
-        private bool CommitCurve(RhinoDoc doc, ObjRef objRef, Curve curveToCommit, List<Guid> newObjectIds)
+        private bool CommitCurve(RhinoDoc doc, ObjRef objRef, Curve curveToCommit, bool isBrepEdge, List<Guid> newObjectIds)
         {
-            if (_deleteInput)
+            if (_deleteInput && !isBrepEdge && objRef.ObjectId != Guid.Empty)
             {
                 return doc.Objects.Replace(objRef.ObjectId, curveToCommit);
             }

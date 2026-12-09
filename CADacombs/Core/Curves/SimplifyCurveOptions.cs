@@ -10,6 +10,9 @@ namespace CADacombs.Core.Curves
     {
         public static Point? WindowLocation { get; set; } = null;
 
+        public static UnitSystem LastUnitSystem { get; set; } = UnitSystem.Unset;
+        public static double LastMetersPerUnit { get; set; } = 0.0;
+
         public static double DistanceTolerance { get; set; } = -1.0;
         public static double MinKinkAngle { get; set; } = -1.0;
         public static double LineDistanceTolerance { get; set; } = -1.0;
@@ -19,16 +22,23 @@ namespace CADacombs.Core.Curves
         // 0 = Simpler curve types, 1 = Joint continuity
         public static int PriorityMode { get; set; } = 0;
 
-        // Bezier target degrees: 2 through 7
+        // Bezier target degrees: 2 through 7 (plus optional MatchInputDegree)
         public static List<int> TargetDegrees { get; set; } = new List<int> { 2, 3, 5 };
+        public static bool BezierMatchInputDegree { get; set; } = false;
 
-        // Uniform multi-span target degrees: 3 through 5
+        // Uniform multi-span target degrees: 3 through 5 (plus IncreaseSpansAsNeeded)
         public static List<int> UniformTargetDegrees { get; set; } = new List<int> { 3, 5 };
+        public static bool UniformIncreaseSpans { get; set; } = true;
 
         public static bool ConvertLines { get; set; } = true;
         public static bool ConvertArcs { get; set; } = true;
         public static bool ConvertBeziers { get; set; } = true;
         public static bool MakeUniform { get; set; } = true;
+
+        // Shared NURBS rationality, arc-shape, & conic preservation controls
+        public static bool ConvertToNonrational { get; set; } = true;
+        public static bool PreserveArcShapedCurves { get; set; } = true;
+        public static bool PreserveOtherRationalConics { get; set; } = true;
 
         // 0 = Do not split, 1 = Split at geometric kinks, 2 = Split at kinks and curvature breaks
         public static int KnotSplitMode { get; set; } = 2;
@@ -57,26 +67,128 @@ namespace CADacombs.Core.Curves
 
         public static bool MergePolylines { get; set; } = true;
         public static bool DeleteInput { get; set; } = true;
+        public static bool DuplicateAttributes { get; set; } = true;
 
         public static int PreviewThickness { get; set; } = 5;
         public static int AutoPreviewTimeout { get; set; } = 3;
 
-        private static double GetDocAbsTol() =>
-            RhinoDoc.ActiveDoc != null && RhinoDoc.ActiveDoc.ModelAbsoluteTolerance > 0.0
-                ? RhinoDoc.ActiveDoc.ModelAbsoluteTolerance
-                : 1e-3;
+        public static double GetDefaultLineTol(RhinoDoc doc = null)
+            => CurveConvertUtils.CleanScaledDouble(0.001 * CurveConvertUtils.GetDocAbsTol(doc));
 
-        public static double GetDefaultLineTol()
-            => Math.Round(0.001 * GetDocAbsTol(), 12);
+        public static double GetDefaultArcBulgeTol(RhinoDoc doc = null)
+            => CurveConvertUtils.GetDefaultMinArcBulge(doc);
 
-        public static double GetDefaultArcBulgeTol()
-            => Math.Round(10.0 * GetDocAbsTol(), 12);
+        public static double GetDefaultDistTol(RhinoDoc doc = null)
+            => CurveConvertUtils.GetDefaultDevTol(doc);
 
-        public static double GetDefaultDistTol()
-            => Math.Round(0.1 * GetDocAbsTol(), 12);
+        public static double GetDefaultMinSegLength(RhinoDoc doc = null)
+            => CurveConvertUtils.GetDefaultMinCurveLength(doc);
 
-        public static double GetDefaultMinSegLength()
-            => Math.Round(100.0 * GetDocAbsTol(), 12);
+        /// <summary>
+        /// Rescales any initialized sticky distance tolerances when the active document's unit system
+        /// changes, and initializes any unset tolerances from the active document.
+        /// </summary>
+        public static bool EnsureDefaultsAndSyncUnits(RhinoDoc doc = null)
+        {
+            RhinoDoc active = doc ?? RhinoDoc.ActiveDoc;
+            bool rescaled = false;
+
+            double scale = CurveConvertUtils.GetUnitScaleForDocument(
+                LastUnitSystem, LastMetersPerUnit, active,
+                out UnitSystem curUnits, out double curMpu);
+
+            bool unitChanged = LastUnitSystem != UnitSystem.Unset &&
+                               LastUnitSystem != UnitSystem.None &&
+                               curUnits != UnitSystem.Unset &&
+                               curUnits != UnitSystem.None &&
+                               ((LastUnitSystem != curUnits) ||
+                                (curUnits == UnitSystem.CustomUnits &&
+                                 Math.Abs(LastMetersPerUnit - curMpu) > 1e-12 * Math.Max(1.0, curMpu)));
+
+            if (unitChanged && Math.Abs(scale - 1.0) > 1e-12)
+            {
+                if (DistanceTolerance > 0.0)
+                    DistanceTolerance = CurveConvertUtils.CleanScaledDouble(DistanceTolerance * scale);
+                if (LineDistanceTolerance > 0.0)
+                    LineDistanceTolerance = CurveConvertUtils.CleanScaledDouble(LineDistanceTolerance * scale);
+                if (ArcBulgeTolerance > 0.0)
+                    ArcBulgeTolerance = CurveConvertUtils.CleanScaledDouble(ArcBulgeTolerance * scale);
+                if (MinSegmentLength > 0.0)
+                    MinSegmentLength = CurveConvertUtils.CleanScaledDouble(MinSegmentLength * scale);
+                rescaled = true;
+            }
+
+            if (DistanceTolerance < 0.0)
+                DistanceTolerance = GetDefaultDistTol(active);
+            if (MinKinkAngle < 0.0)
+                MinKinkAngle = 5.0;
+            if (LineDistanceTolerance < 0.0)
+                LineDistanceTolerance = GetDefaultLineTol(active);
+            if (ArcBulgeTolerance < 0.0)
+                ArcBulgeTolerance = GetDefaultArcBulgeTol(active);
+            if (MinSegmentLength < 0.0)
+                MinSegmentLength = GetDefaultMinSegLength(active);
+
+            if (curUnits != UnitSystem.Unset)
+            {
+                LastUnitSystem = curUnits;
+                LastMetersPerUnit = curMpu;
+            }
+
+            return rescaled;
+        }
+
+        public static void ResetToDefaults(RhinoDoc doc = null)
+        {
+            RhinoDoc active = doc ?? RhinoDoc.ActiveDoc;
+
+            DistanceTolerance = GetDefaultDistTol(active);
+            MinKinkAngle = 5.0;
+            LineDistanceTolerance = GetDefaultLineTol(active);
+            ArcBulgeTolerance = GetDefaultArcBulgeTol(active);
+            MinSegmentLength = GetDefaultMinSegLength(active);
+
+            PriorityMode = 0;
+
+            TargetDegrees = new List<int> { 2, 3, 5 };
+            BezierMatchInputDegree = false;
+
+            UniformTargetDegrees = new List<int> { 3, 5 };
+            UniformIncreaseSpans = true;
+
+            ConvertLines = true;
+            ConvertArcs = true;
+            ConvertBeziers = true;
+            MakeUniform = true;
+
+            ConvertToNonrational = true;
+            PreserveArcShapedCurves = true;
+            PreserveOtherRationalConics = true;
+
+            KnotSplitMode = 2;
+
+            SmoothJoints = true;
+            SmoothJointsMode = 1;
+            SmoothLineMode = 1;
+            SmoothArcMode = 1;
+            SmoothNurbsMode = 2;
+            SmoothIncrAsNeeded = 0;
+            SmoothPreserveOpenEnds = 2;
+            SmoothPreventExtraInflections = true;
+            SmoothPreserveInternalContinuity = true;
+            SmoothMaxInternalContinuity = 2;
+
+            MergePolylines = true;
+            DeleteInput = true;
+            DuplicateAttributes = true;
+
+            PreviewThickness = 5;
+            AutoPreviewTimeout = 3;
+
+            CurveConvertUtils.CaptureDocumentUnits(active, out UnitSystem curUnits, out double curMpu);
+            LastUnitSystem = curUnits;
+            LastMetersPerUnit = curMpu;
+        }
 
         private static List<int> ParseDegreeList(string csv, int minDeg, int maxDeg, List<int> fallback)
         {
@@ -93,6 +205,14 @@ namespace CADacombs.Core.Curves
 
         public static void Load(Rhino.PersistentSettings settings)
         {
+            int savedUnits = settings.GetInteger("SimpCrv_LastUnitSystem", (int)LastUnitSystem);
+            LastUnitSystem = (savedUnits >= byte.MinValue &&
+                              savedUnits <= byte.MaxValue &&
+                              Enum.IsDefined(typeof(UnitSystem), (byte)savedUnits))
+                ? (UnitSystem)savedUnits
+                : UnitSystem.Unset;
+            LastMetersPerUnit = settings.GetDouble("SimpCrv_LastMetersPerUnit", LastMetersPerUnit);
+
             DistanceTolerance = settings.GetDouble("SimpCrv_DistTol", DistanceTolerance);
             MinKinkAngle = settings.GetDouble("SimpCrv_AngleTol", MinKinkAngle);
             LineDistanceTolerance = settings.GetDouble("SimpCrv_LineDistTol", LineDistanceTolerance);
@@ -103,14 +223,20 @@ namespace CADacombs.Core.Curves
 
             string bezCsv = settings.GetString("SimpCrv_TargetDegrees", string.Join(",", TargetDegrees));
             TargetDegrees = ParseDegreeList(bezCsv, 2, 7, new List<int> { 2, 3, 5 });
+            BezierMatchInputDegree = settings.GetBool("SimpCrv_BezierMatchInputDeg", BezierMatchInputDegree);
 
             string uniCsv = settings.GetString("SimpCrv_UniformTargetDegrees", string.Join(",", UniformTargetDegrees));
             UniformTargetDegrees = ParseDegreeList(uniCsv, 3, 5, new List<int> { 3, 5 });
+            UniformIncreaseSpans = settings.GetBool("SimpCrv_UniformIncreaseSpans", UniformIncreaseSpans);
 
             ConvertLines = settings.GetBool("SimpCrv_ConvertLines", ConvertLines);
             ConvertArcs = settings.GetBool("SimpCrv_ConvertArcs", ConvertArcs);
             ConvertBeziers = settings.GetBool("SimpCrv_ConvertBeziers", ConvertBeziers);
             MakeUniform = settings.GetBool("SimpCrv_MakeUniform", MakeUniform);
+
+            ConvertToNonrational = settings.GetBool("SimpCrv_ConvertToNonrational", ConvertToNonrational);
+            PreserveArcShapedCurves = settings.GetBool("SimpCrv_PreserveArcShaped", PreserveArcShapedCurves);
+            PreserveOtherRationalConics = settings.GetBool("SimpCrv_PreserveOtherConics", PreserveOtherRationalConics);
 
             KnotSplitMode = Math.Max(0, Math.Min(2, settings.GetInteger("SimpCrv_KnotSplitMode", KnotSplitMode)));
 
@@ -128,6 +254,7 @@ namespace CADacombs.Core.Curves
 
             MergePolylines = settings.GetBool("SimpCrv_MergePolylines", MergePolylines);
             DeleteInput = settings.GetBool("SimpCrv_DeleteInput", DeleteInput);
+            DuplicateAttributes = settings.GetBool("SimpCrv_DuplicateAttributes", DuplicateAttributes);
 
             PreviewThickness = Math.Max(1, Math.Min(100, settings.GetInteger("SimpCrv_PreviewThickness", PreviewThickness)));
             AutoPreviewTimeout = Math.Max(1, Math.Min(60, settings.GetInteger("SimpCrv_AutoPreviewTimeout", AutoPreviewTimeout)));
@@ -139,6 +266,9 @@ namespace CADacombs.Core.Curves
 
         public static void Save(Rhino.PersistentSettings settings)
         {
+            settings.SetInteger("SimpCrv_LastUnitSystem", (int)LastUnitSystem);
+            settings.SetDouble("SimpCrv_LastMetersPerUnit", LastMetersPerUnit);
+
             settings.SetDouble("SimpCrv_DistTol", DistanceTolerance);
             settings.SetDouble("SimpCrv_AngleTol", MinKinkAngle);
             settings.SetDouble("SimpCrv_LineDistTol", LineDistanceTolerance);
@@ -148,12 +278,19 @@ namespace CADacombs.Core.Curves
             settings.SetInteger("SimpCrv_PriorityMode", PriorityMode);
 
             settings.SetString("SimpCrv_TargetDegrees", string.Join(",", TargetDegrees.Where(d => d >= 2 && d <= 7).Distinct().OrderBy(d => d)));
+            settings.SetBool("SimpCrv_BezierMatchInputDeg", BezierMatchInputDegree);
+
             settings.SetString("SimpCrv_UniformTargetDegrees", string.Join(",", UniformTargetDegrees.Where(d => d >= 3 && d <= 5).Distinct().OrderBy(d => d)));
+            settings.SetBool("SimpCrv_UniformIncreaseSpans", UniformIncreaseSpans);
 
             settings.SetBool("SimpCrv_ConvertLines", ConvertLines);
             settings.SetBool("SimpCrv_ConvertArcs", ConvertArcs);
             settings.SetBool("SimpCrv_ConvertBeziers", ConvertBeziers);
             settings.SetBool("SimpCrv_MakeUniform", MakeUniform);
+
+            settings.SetBool("SimpCrv_ConvertToNonrational", ConvertToNonrational);
+            settings.SetBool("SimpCrv_PreserveArcShaped", PreserveArcShapedCurves);
+            settings.SetBool("SimpCrv_PreserveOtherConics", PreserveOtherRationalConics);
 
             settings.SetInteger("SimpCrv_KnotSplitMode", KnotSplitMode);
 
@@ -171,6 +308,7 @@ namespace CADacombs.Core.Curves
 
             settings.SetBool("SimpCrv_MergePolylines", MergePolylines);
             settings.SetBool("SimpCrv_DeleteInput", DeleteInput);
+            settings.SetBool("SimpCrv_DuplicateAttributes", DuplicateAttributes);
 
             settings.SetInteger("SimpCrv_PreviewThickness", PreviewThickness);
             settings.SetInteger("SimpCrv_AutoPreviewTimeout", AutoPreviewTimeout);

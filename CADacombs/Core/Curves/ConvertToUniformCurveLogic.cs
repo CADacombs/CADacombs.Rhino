@@ -31,7 +31,7 @@ namespace CADacombs.Core.Curves
             var res = TryMakeUniformStandaloneCore(
                 crvIn, limitDev, devTol,
                 preserveEndTangents, preserveEndCurvatures,
-                increaseSpansAsNeeded: false, maxSpans: 64, trackFailureDev: false);
+                increaseSpansAsNeeded: false, maxSpans: 64, convertToNonrational: true, trackFailureDev: false);
             return (res.UniformCurve, res.Deviation, res.Log);
         }
 
@@ -48,11 +48,29 @@ namespace CADacombs.Core.Curves
             var res = TryMakeUniformStandaloneCore(
                 crvIn, limitDev, devTol,
                 preserveEndTangents, preserveEndCurvatures,
-                increaseSpansAsNeeded, maxSpans, trackFailureDev: false);
+                increaseSpansAsNeeded, maxSpans, convertToNonrational: true, trackFailureDev: false);
             return (res.UniformCurve, res.Deviation, res.Log);
         }
 
-        // 6-parameter target-degrees overload (used by SimplifyCrvLogic; degrees 3..5 when targetDegrees != null)
+        // 8-parameter standalone overload adding explicit ConvertToNonrational control
+        public static (NurbsCurve UniformCurve, double Deviation, string Log) TryMakeUniform(
+            Curve crvIn,
+            bool limitDev,
+            double devTol,
+            bool preserveEndTangents,
+            bool preserveEndCurvatures,
+            bool increaseSpansAsNeeded,
+            int maxSpans,
+            bool convertToNonrational)
+        {
+            var res = TryMakeUniformStandaloneCore(
+                crvIn, limitDev, devTol,
+                preserveEndTangents, preserveEndCurvatures,
+                increaseSpansAsNeeded, maxSpans, convertToNonrational, trackFailureDev: false);
+            return (res.UniformCurve, res.Deviation, res.Log);
+        }
+
+        // 6-parameter target-degrees overload (used by SimplifyCrvLogic & regression suite; degrees 3..5 when targetDegrees != null)
         public static (NurbsCurve UniformCurve, double Deviation, string Log) TryMakeUniform(
             Curve crvIn,
             IList<int> targetDegrees,
@@ -61,18 +79,41 @@ namespace CADacombs.Core.Curves
             bool preserveEndTangents,
             bool preserveEndCurvatures)
         {
+            return TryMakeUniform(
+                crvIn, targetDegrees, limitDev, devTol,
+                preserveEndTangents, preserveEndCurvatures,
+                convertToNonrational: true, increaseSpansAsNeeded: true, maxSpans: 48);
+        }
+
+        // 9-parameter target-degrees overload adding ConvertToNonrational & IncreaseSpansAsNeeded control
+        public static (NurbsCurve UniformCurve, double Deviation, string Log) TryMakeUniform(
+            Curve crvIn,
+            IList<int> targetDegrees,
+            bool limitDev,
+            double devTol,
+            bool preserveEndTangents,
+            bool preserveEndCurvatures,
+            bool convertToNonrational,
+            bool increaseSpansAsNeeded = true,
+            int maxSpans = 48)
+        {
             if (targetDegrees == null)
             {
                 var standalone = TryMakeUniformStandaloneCore(
                     crvIn, limitDev, devTol,
                     preserveEndTangents, preserveEndCurvatures,
-                    increaseSpansAsNeeded: false, maxSpans: 64, trackFailureDev: false);
+                    increaseSpansAsNeeded: increaseSpansAsNeeded,
+                    maxSpans: maxSpans,
+                    convertToNonrational: convertToNonrational,
+                    trackFailureDev: false);
                 return (standalone.UniformCurve, standalone.Deviation, standalone.Log);
             }
 
             var res = TryMakeUniformTargetDegreesCore(
                 crvIn, targetDegrees, limitDev, devTol,
-                preserveEndTangents, preserveEndCurvatures, trackFailureDev: false);
+                preserveEndTangents, preserveEndCurvatures,
+                convertToNonrational, increaseSpansAsNeeded, maxSpans,
+                trackFailureDev: false);
             return (res.UniformCurve, res.Deviation, res.Log);
         }
 
@@ -83,10 +124,10 @@ namespace CADacombs.Core.Curves
             double devTol,
             KnotRemovalUtils.PreserveEndType preserveEnds)
         {
-            return TryMakeUniformDetailed(crvIn, limitDev, devTol, preserveEnds, increaseSpansAsNeeded: false, maxSpans: 64);
+            return TryMakeUniformDetailed(crvIn, limitDev, devTol, preserveEnds, increaseSpansAsNeeded: false, maxSpans: 64, convertToNonrational: true);
         }
 
-        // Full 6-parameter detailed standalone entry point for ccConvertCrvToUniform
+        // Backward-compatible 6-parameter detailed entry point
         public static (NurbsCurve UniformCurve, double Deviation, bool WasSkipped, string Log) TryMakeUniformDetailed(
             Curve crvIn,
             bool limitDev,
@@ -95,16 +136,29 @@ namespace CADacombs.Core.Curves
             bool increaseSpansAsNeeded,
             int maxSpans = 64)
         {
+            return TryMakeUniformDetailed(crvIn, limitDev, devTol, preserveEnds, increaseSpansAsNeeded, maxSpans, convertToNonrational: true);
+        }
+
+        // Full 7-parameter detailed standalone entry point for ccConvertCrvToUniform
+        public static (NurbsCurve UniformCurve, double Deviation, bool WasSkipped, string Log) TryMakeUniformDetailed(
+            Curve crvIn,
+            bool limitDev,
+            double devTol,
+            KnotRemovalUtils.PreserveEndType preserveEnds,
+            bool increaseSpansAsNeeded,
+            int maxSpans,
+            bool convertToNonrational)
+        {
             bool preserveTan = preserveEnds != KnotRemovalUtils.PreserveEndType.None;
             bool preserveCurv = preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature;
             return TryMakeUniformStandaloneCore(
                 crvIn, limitDev, devTol,
                 preserveTan, preserveCurv,
-                increaseSpansAsNeeded, maxSpans, trackFailureDev: true);
+                increaseSpansAsNeeded, maxSpans, convertToNonrational, trackFailureDev: true);
         }
 
         // =====================================================================
-        // STANDALONE MULTI-METHOD NON-RATIONAL UNIFORM SOLVER
+        // STANDALONE MULTI-METHOD UNIFORM SOLVER
         // =====================================================================
 
         private static (NurbsCurve UniformCurve, double Deviation, bool WasSkipped, string Log) TryMakeUniformStandaloneCore(
@@ -115,6 +169,7 @@ namespace CADacombs.Core.Curves
             bool preserveEndCurvatures,
             bool increaseSpansAsNeeded,
             int maxSpans,
+            bool convertToNonrational,
             bool trackFailureDev)
         {
             if (crvIn == null)
@@ -129,9 +184,11 @@ namespace CADacombs.Core.Curves
 
             try
             {
-                // Strict non-rational output policy: rational curves are never skipped as "already uniform".
-                if (!ncIn.IsRational && UniformityChecker.IsUniform(ncIn))
-                    return (null, 0.0, true, "Curve is already a non-rational uniform curve.");
+                // Skip if already uniform and either ConvertToNonrational is No or input is already non-rational.
+                if ((!convertToNonrational || !ncIn.IsRational) && UniformityChecker.IsUniform(ncIn))
+                    return (null, 0.0, true, convertToNonrational
+                        ? "Curve is already a non-rational uniform curve."
+                        : "Curve is already uniform.");
 
                 double docAbsTol = RhinoDoc.ActiveDoc != null && RhinoDoc.ActiveDoc.ModelAbsoluteTolerance > 0.0
                     ? RhinoDoc.ActiveDoc.ModelAbsoluteTolerance
@@ -177,7 +234,7 @@ namespace CADacombs.Core.Curves
                 int effectiveMaxSpans = increaseSpansAsNeeded ? Math.Max(minStartSpans, clampedMaxSpans) : baseSpans;
 
                 int exactSubdivSpans = increaseSpansAsNeeded
-                    ? TryFindExactSubdivisionSpanCount(ncIn, minStartSpans, effectiveMaxSpans)
+                    ? TryFindExactSubdivisionSpanCount(ncIn, minStartSpans, effectiveMaxSpans, allowRational: !convertToNonrational)
                     : -1;
 
                 SpanEvalResult EvaluateSpanCount(int targetSpans)
@@ -195,7 +252,7 @@ namespace CADacombs.Core.Curves
                         if (cand == null) return;
 
                         if (!cand.IsValid ||
-                            cand.IsRational ||
+                            (convertToNonrational && cand.IsRational) ||
                             cand.Degree != deg ||
                             cand.SpanCount != targetSpans ||
                             !UniformityChecker.IsUniform(cand))
@@ -241,8 +298,16 @@ namespace CADacombs.Core.Curves
                     // Method A: Exact Boehm Knot-Insertion Subdivision (when targetSpans is an exact grid multiple)
                     if (targetSpans == exactSubdivSpans)
                     {
-                        NurbsCurve subdiv = TryBuildExactSubdivision(ncIn, targetSpans);
+                        NurbsCurve subdiv = TryBuildExactSubdivision(ncIn, targetSpans, allowRational: !convertToNonrational);
                         ConsiderCandidate(subdiv, "ExactSubdiv");
+                    }
+
+                    // Method B0: In-Place Weight-Preserving Rational Knot Regularization (only when ConvertToNonrational == false)
+                    if (!convertToNonrational && ncIn.IsRational && targetSpans == baseSpans && ncIn.Points.Count == targetSpans + deg)
+                    {
+                        NurbsCurve inPlaceRat = TryBuildInPlaceRational(
+                            ncIn, deg, isPeriodic, wantTan, preserveEndCurvatures);
+                        ConsiderCandidate(inPlaceRat, "InPlaceRational");
                     }
 
                     // Method B: In-Place Non-Rational Euclidean Knot Regularization (at base CV count)
@@ -403,7 +468,7 @@ namespace CADacombs.Core.Curves
         }
 
         // =====================================================================
-        // SIMPLIFYCRV TARGET-DEGREES OVERLOAD CORE (PRESERVED UNCHANGED)
+        // SIMPLIFYCRV TARGET-DEGREES OVERLOAD CORE
         // =====================================================================
 
         private static (NurbsCurve UniformCurve, double Deviation, bool WasSkipped, string Log) TryMakeUniformTargetDegreesCore(
@@ -413,6 +478,9 @@ namespace CADacombs.Core.Curves
             double devTol,
             bool preserveEndTangents,
             bool preserveEndCurvatures,
+            bool convertToNonrational,
+            bool increaseSpansAsNeeded,
+            int maxSpansCap,
             bool trackFailureDev)
         {
             if (crvIn == null) return (null, 0.0, true, "Input is null.");
@@ -423,12 +491,19 @@ namespace CADacombs.Core.Curves
 
             try
             {
-                double docAbsTol = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelAbsoluteTolerance : 1e-3;
-                double docAngRad = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelAngleToleranceRadians : RhinoMath.ToRadians(1.0);
-                double docRelTol = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelRelativeTolerance : 0.01;
+                double docAbsTol = RhinoDoc.ActiveDoc != null && RhinoDoc.ActiveDoc.ModelAbsoluteTolerance > 0.0
+                    ? RhinoDoc.ActiveDoc.ModelAbsoluteTolerance
+                    : 1e-3;
+                double docAngRad = RhinoDoc.ActiveDoc != null && RhinoDoc.ActiveDoc.ModelAngleToleranceRadians > 0.0
+                    ? RhinoDoc.ActiveDoc.ModelAngleToleranceRadians
+                    : RhinoMath.ToRadians(1.0);
+                double docRelTol = RhinoDoc.ActiveDoc != null && RhinoDoc.ActiveDoc.ModelRelativeTolerance > 0.0
+                    ? RhinoDoc.ActiveDoc.ModelRelativeTolerance
+                    : 0.01;
 
                 double activeDevTol = limitDev ? devTol : double.MaxValue;
                 double sampleTol = Math.Max(1e-6, Math.Min(0.1 * docAbsTol, limitDev && devTol > 0.0 ? 0.1 * devTol : 0.1 * docAbsTol));
+                double posTol = Math.Max(1e-6, 0.01 * docAbsTol);
                 double angTol = Math.Max(0.1 * docAngRad, 1e-6);
                 double curvRelTol = Math.Max(0.1 * docRelTol, 1e-4);
 
@@ -441,93 +516,175 @@ namespace CADacombs.Core.Curves
                 if (activeDegrees.Count == 0)
                     return (null, 0.0, true, "No target degrees (3-5) enabled for uniform conversion.");
 
-                if (!ncIn.IsRational && UniformityChecker.IsUniform(ncIn) && activeDegrees.Contains(ncIn.Degree))
+                if ((!convertToNonrational || !ncIn.IsRational) &&
+                    UniformityChecker.IsUniform(ncIn) &&
+                    activeDegrees.Contains(ncIn.Degree))
+                {
                     return (null, 0.0, true, $"Curve is already uniform at degree {ncIn.Degree}.");
+                }
 
                 double bestFailedDev = double.MaxValue;
+                bool wantTan = preserveEndTangents || preserveEndCurvatures;
+                bool isPeriodic = ncIn.IsPeriodic;
+                bool isClosed = ncIn.IsClosed;
+                int clampedCap = Math.Max(2, Math.Min(HardMaxSpans, maxSpansCap));
 
-                bool degreeAllowedForInPlace = !ncIn.IsRational && activeDegrees.Contains(ncIn.Degree);
-                bool hasSimpleKnots = ncIn.IsPeriodic || (ncIn.Points.Count == ncIn.SpanCount + ncIn.Degree);
-                bool enoughCvsForCurv = !preserveEndCurvatures || ncIn.IsPeriodic || ncIn.Points.Count >= 6;
-
-                if (degreeAllowedForInPlace && hasSimpleKnots && enoughCvsForCurv)
+                bool ValidateTargetCandidate(NurbsCurve cand, int expectedDeg, int expectedSpans, out double candDev)
                 {
-                    NurbsCurve ncDirect = ncIn.DuplicateCurve() as NurbsCurve;
-                    if (ncDirect != null)
+                    candDev = double.MaxValue;
+                    if (cand == null || !cand.IsValid) return false;
+                    if (convertToNonrational && cand.IsRational) return false;
+                    if (cand.Degree != expectedDeg || cand.SpanCount != expectedSpans) return false;
+                    if (!UniformityChecker.IsUniform(cand)) return false;
+
+                    if (!ValidateTopologyAndEnds(
+                            cand, ncIn, isPeriodic, isClosed,
+                            wantTan, preserveEndCurvatures,
+                            posTol, angTol, curvRelTol))
                     {
-                        if (ncIn.IsPeriodic)
-                            ncDirect.Knots.CreatePeriodicKnots(1.0);
-                        else
-                            ncDirect.Knots.CreateUniformKnots(1.0);
+                        return false;
+                    }
 
-                        bool condOk = true;
-                        if (!ncDirect.IsPeriodic && (preserveEndTangents || preserveEndCurvatures))
+                    return Curve.GetDistancesBetweenCurves(crvIn, cand, sampleTol, out candDev, out _, out _, out _, out _, out _);
+                }
+
+                // 1. Same-degree fast paths when ncIn.Degree is in activeDegrees
+                if (activeDegrees.Contains(ncIn.Degree))
+                {
+                    int inDeg = ncIn.Degree;
+                    int inBaseSpans = Math.Max(1, ncIn.Points.Count - inDeg);
+                    if (isPeriodic && inBaseSpans < inDeg + 1) inBaseSpans = inDeg + 1;
+                    int inMaxSpans = increaseSpansAsNeeded
+                        ? Math.Max(inBaseSpans, Math.Min(clampedCap, Math.Max(ncIn.SpanCount * 3, 12)))
+                        : inBaseSpans;
+
+                    // 1a. Exact Boehm knot subdivision (0 geometric deviation)
+                    if (increaseSpansAsNeeded)
+                    {
+                        int subdivSpans = TryFindExactSubdivisionSpanCount(ncIn, inBaseSpans + 1, inMaxSpans, allowRational: !convertToNonrational);
+                        if (subdivSpans > 0)
                         {
-                            var condType = preserveEndCurvatures
-                                ? NurbsCurve.NurbsCurveEndConditionType.Curvature
-                                : NurbsCurve.NurbsCurveEndConditionType.Tangency;
-                            condOk = MatchEndConditions(ncDirect, ncIn, condType) &&
-                                     VerifyEndContinuity(ncDirect, ncIn, preserveEndTangents || preserveEndCurvatures, preserveEndCurvatures, angTol, curvRelTol);
+                            NurbsCurve subdiv = TryBuildExactSubdivision(ncIn, subdivSpans, allowRational: !convertToNonrational);
+                            if (ValidateTargetCandidate(subdiv, inDeg, subdivSpans, out double subdivDev) && subdivDev <= activeDevTol)
+                                return (subdiv, subdivDev, false, $"Exact subdivision uniform deg {inDeg} ({subdivSpans} spans, Dev: {subdivDev:E3}).");
+                            subdiv?.Dispose();
+                        }
+                    }
+
+                    // 1b. In-place knot regularization (rational weight-preserving when allowed, plus non-rational Euclidean)
+                    bool hasSimpleKnots = isPeriodic || (ncIn.Points.Count == ncIn.SpanCount + inDeg);
+                    bool enoughCvsForCurv = !preserveEndCurvatures || isPeriodic || ncIn.Points.Count >= 6;
+
+                    if (hasSimpleKnots && enoughCvsForCurv)
+                    {
+                        NurbsCurve bestDirect = null;
+                        double bestDirectDev = double.MaxValue;
+
+                        if (!convertToNonrational && ncIn.IsRational)
+                        {
+                            NurbsCurve ratDirect = TryBuildInPlaceRational(ncIn, inDeg, isPeriodic, wantTan, preserveEndCurvatures);
+                            if (ValidateTargetCandidate(ratDirect, inDeg, ncIn.SpanCount, out double ratDev))
+                            {
+                                if (ratDev <= activeDevTol)
+                                {
+                                    bestDirect = ratDirect;
+                                    bestDirectDev = ratDev;
+                                    ratDirect = null;
+                                }
+                                else if (trackFailureDev && ratDev < bestFailedDev)
+                                {
+                                    bestFailedDev = ratDev;
+                                }
+                            }
+                            ratDirect?.Dispose();
                         }
 
-                        if (condOk &&
-                            !ncDirect.IsRational &&
-                            UniformityChecker.IsUniform(ncDirect) &&
-                            Curve.GetDistancesBetweenCurves(crvIn, ncDirect, sampleTol, out double directDev, out _, out _, out _, out _, out _))
+                        if (!ncIn.IsRational || convertToNonrational)
                         {
-                            if (directDev <= activeDevTol)
-                                return (ncDirect, directDev, false, $"Successfully made uniform at degree {ncDirect.Degree} (Dev: {directDev:E3}).");
-
-                            if (trackFailureDev && directDev < bestFailedDev)
-                                bestFailedDev = directDev;
+                            NurbsCurve nonRatDirect = TryBuildInPlaceNonRational(ncIn, inDeg, isPeriodic, wantTan, preserveEndCurvatures);
+                            if (ValidateTargetCandidate(nonRatDirect, inDeg, ncIn.SpanCount, out double nrDev))
+                            {
+                                if (nrDev <= activeDevTol && nrDev < bestDirectDev)
+                                {
+                                    bestDirect?.Dispose();
+                                    bestDirect = nonRatDirect;
+                                    bestDirectDev = nrDev;
+                                    nonRatDirect = null;
+                                }
+                                else if (trackFailureDev && nrDev < bestFailedDev)
+                                {
+                                    bestFailedDev = nrDev;
+                                }
+                            }
+                            nonRatDirect?.Dispose();
                         }
 
-                        ncDirect.Dispose();
+                        if (bestDirect != null)
+                            return (bestDirect, bestDirectDev, false, $"Successfully made uniform at degree {inDeg} (Dev: {bestDirectDev:E3}).");
                     }
                 }
 
-                bool wantTan = preserveEndTangents || preserveEndCurvatures;
-                int maxSpans = Math.Min(48, Math.Max(ncIn.SpanCount * 3, 12));
-
+                // 2. Ascending degree & span search (competing OpenNURBS Rebuild with LeastSquaresGN at base span count)
                 foreach (int deg in activeDegrees)
                 {
-                    int minSpans = (!ncIn.IsPeriodic && preserveEndCurvatures)
+                    int minSpans = (!isPeriodic && preserveEndCurvatures)
                         ? Math.Max(2, 6 - deg)
-                        : Math.Max(2, ncIn.IsPeriodic ? deg + 1 : 2);
+                        : Math.Max(2, isPeriodic ? deg + 1 : 2);
 
-                    for (int nSpans = minSpans; nSpans <= maxSpans; nSpans++)
+                    int baseTargetSpans = Math.Max(minSpans, ncIn.SpanCount);
+                    int startSpans = increaseSpansAsNeeded ? minSpans : baseTargetSpans;
+                    int effMaxSpans = increaseSpansAsNeeded
+                        ? Math.Max(baseTargetSpans, Math.Min(clampedCap, Math.Max(ncIn.SpanCount * 3, 12)))
+                        : baseTargetSpans;
+
+                    for (int nSpans = startSpans; nSpans <= effMaxSpans; nSpans++)
                     {
-                        int pointCount = ncIn.IsPeriodic ? Math.Max(nSpans, deg + 1) : (nSpans + deg);
-                        NurbsCurve rebuilt = ncIn.Rebuild(pointCount, deg, wantTan);
-                        if (rebuilt == null || !rebuilt.IsValid)
+                        NurbsCurve bestAtSpan = null;
+                        double bestAtSpanDev = double.MaxValue;
+
+                        NurbsCurve rebuilt = TryBuildOpenNurbsRebuild(ncIn, deg, nSpans, isPeriodic, wantTan, preserveEndCurvatures);
+                        if (ValidateTargetCandidate(rebuilt, deg, nSpans, out double rebDev))
                         {
-                            rebuilt?.Dispose();
-                            continue;
+                            if (rebDev <= activeDevTol)
+                            {
+                                bestAtSpan = rebuilt;
+                                bestAtSpanDev = rebDev;
+                                rebuilt = null;
+                            }
+                            else if (trackFailureDev && rebDev < bestFailedDev)
+                            {
+                                bestFailedDev = rebDev;
+                            }
+                        }
+                        rebuilt?.Dispose();
+
+                        if ((nSpans == baseTargetSpans || !increaseSpansAsNeeded) && nSpans <= MaxLsGnSpans)
+                        {
+                            NurbsCurve lsGn = TryFitConstrainedUniformBSpline(
+                                crvIn, ncIn, deg, nSpans, isPeriodic,
+                                wantTan, preserveEndCurvatures, docAbsTol);
+                            if (ValidateTargetCandidate(lsGn, deg, nSpans, out double lsDev))
+                            {
+                                if (lsDev <= activeDevTol && lsDev < bestAtSpanDev)
+                                {
+                                    bestAtSpan?.Dispose();
+                                    bestAtSpan = lsGn;
+                                    bestAtSpanDev = lsDev;
+                                    lsGn = null;
+                                }
+                                else if (trackFailureDev && lsDev < bestFailedDev)
+                                {
+                                    bestFailedDev = lsDev;
+                                }
+                            }
+                            lsGn?.Dispose();
                         }
 
-                        bool endOk = true;
-                        if (!rebuilt.IsPeriodic && wantTan)
+                        if (bestAtSpan != null)
                         {
-                            var condType = preserveEndCurvatures
-                                ? NurbsCurve.NurbsCurveEndConditionType.Curvature
-                                : NurbsCurve.NurbsCurveEndConditionType.Tangency;
-                            endOk = MatchEndConditions(rebuilt, ncIn, condType) &&
-                                    VerifyEndContinuity(rebuilt, ncIn, wantTan, preserveEndCurvatures, angTol, curvRelTol);
+                            return (bestAtSpan, bestAtSpanDev, false,
+                                $"Uniform deg {deg} ({bestAtSpan.SpanCount} spans, Dev: {bestAtSpanDev:E3}).");
                         }
-
-                        if (endOk &&
-                            !rebuilt.IsRational &&
-                            UniformityChecker.IsUniform(rebuilt) &&
-                            Curve.GetDistancesBetweenCurves(crvIn, rebuilt, sampleTol, out double dev, out _, out _, out _, out _, out _))
-                        {
-                            if (dev <= activeDevTol)
-                                return (rebuilt, dev, false, $"Rebuilt uniform deg {deg} ({rebuilt.SpanCount} spans, Dev: {dev:E3}).");
-
-                            if (trackFailureDev && dev < bestFailedDev)
-                                bestFailedDev = dev;
-                        }
-
-                        rebuilt.Dispose();
                     }
                 }
 
@@ -544,9 +701,9 @@ namespace CADacombs.Core.Curves
         // CANDIDATE GENERATORS (METHODS A, B, C, D)
         // =====================================================================
 
-        private static int TryFindExactSubdivisionSpanCount(NurbsCurve ncIn, int minSpans, int maxSpans)
+        private static int TryFindExactSubdivisionSpanCount(NurbsCurve ncIn, int minSpans, int maxSpans, bool allowRational = false)
         {
-            if (ncIn == null || ncIn.IsRational || ncIn.IsPeriodic)
+            if (ncIn == null || (!allowRational && ncIn.IsRational) || ncIn.IsPeriodic)
                 return -1;
 
             int deg = ncIn.Degree;
@@ -588,9 +745,9 @@ namespace CADacombs.Core.Curves
             return -1;
         }
 
-        private static NurbsCurve TryBuildExactSubdivision(NurbsCurve ncIn, int targetSpans)
+        private static NurbsCurve TryBuildExactSubdivision(NurbsCurve ncIn, int targetSpans, bool allowRational = false)
         {
-            if (ncIn == null || ncIn.IsRational || ncIn.IsPeriodic)
+            if (ncIn == null || (!allowRational && ncIn.IsRational) || ncIn.IsPeriodic)
                 return null;
 
             double[] sv = ncIn.SpanVector();
@@ -629,13 +786,55 @@ namespace CADacombs.Core.Curves
             }
 
             subdiv.Knots.CreateUniformKnots(1.0);
-            if (!subdiv.IsValid || subdiv.IsRational || subdiv.SpanCount != targetSpans)
+            if (!subdiv.IsValid || (!allowRational && subdiv.IsRational) || subdiv.SpanCount != targetSpans)
             {
                 subdiv.Dispose();
                 return null;
             }
 
             return subdiv;
+        }
+
+        private static NurbsCurve TryBuildInPlaceRational(
+            NurbsCurve ncIn,
+            int deg,
+            bool isPeriodic,
+            bool wantTan,
+            bool preserveEndCurvatures)
+        {
+            int nPts = ncIn.Points.Count;
+            if (!isPeriodic && preserveEndCurvatures && deg >= 2 && nPts < 6)
+                return null;
+
+            NurbsCurve ncDirect = ncIn.DuplicateCurve() as NurbsCurve;
+            if (ncDirect == null)
+                return null;
+
+            if (isPeriodic)
+                ncDirect.Knots.CreatePeriodicKnots(1.0);
+            else
+                ncDirect.Knots.CreateUniformKnots(1.0);
+
+            if (!ncDirect.IsValid)
+            {
+                ncDirect.Dispose();
+                return null;
+            }
+
+            if (!isPeriodic && wantTan)
+            {
+                var condType = (preserveEndCurvatures && deg >= 2)
+                    ? NurbsCurve.NurbsCurveEndConditionType.Curvature
+                    : NurbsCurve.NurbsCurveEndConditionType.Tangency;
+
+                if (!MatchEndConditions(ncDirect, ncIn, condType))
+                {
+                    ncDirect.Dispose();
+                    return null;
+                }
+            }
+
+            return ncDirect;
         }
 
         private static NurbsCurve TryBuildInPlaceNonRational(

@@ -62,6 +62,7 @@ namespace CADacombs.Commands.Modeling.Curves
         private Button _btnReport;
         private CheckBox _chkReportToClipboard;
         private CheckBox _chkDebug;
+        private Button _btnResetDefaults;
 
         // Bottom pinned non-scrollable section
         private Control _bottomSection;
@@ -91,6 +92,7 @@ namespace CADacombs.Commands.Modeling.Curves
         private Font _swatchFont;
 
         private CheckBox _chkDeleteInput;
+        private CheckBox _chkDuplicateAttributes;
         private Button _btnOk;
         private Button _btnCancel;
 
@@ -101,6 +103,7 @@ namespace CADacombs.Commands.Modeling.Curves
 
         private bool _previewPending = false;
         private bool _isUpdatingTextProgrammatically = false;
+        private bool _isSuppressingOptionEvents = false;
         private bool _hasAppliedMeasuredSize = false;
         private UITimer _typingTimer;
 
@@ -164,16 +167,7 @@ namespace CADacombs.Commands.Modeling.Curves
             _inputCurves = inputCurves;
             _conduit = conduit;
 
-            if (SmoothCrvJointsOptions.DevTol <= 0.0)
-                SmoothCrvJointsOptions.DevTol = SmoothCrvJointsOptions.GetDefaultDevTol();
-            if (SmoothCrvJointsOptions.PosTol <= 0.0)
-                SmoothCrvJointsOptions.PosTol = SmoothCrvJointsOptions.GetDefaultPosTol();
-            if (SmoothCrvJointsOptions.SkipAngleTolDeg <= 0.0)
-                SmoothCrvJointsOptions.SkipAngleTolDeg = SmoothCrvJointsOptions.GetDefaultAngleTolDeg();
-            if (SmoothCrvJointsOptions.SkipCurvTolPct <= 0.0)
-                SmoothCrvJointsOptions.SkipCurvTolPct = SmoothCrvJointsOptions.GetDefaultCurvMagTolPct();
-            if (SmoothCrvJointsOptions.MinKinkAngle <= 0.0)
-                SmoothCrvJointsOptions.MinKinkAngle = 5.0;
+            SmoothCrvJointsOptions.EnsureDefaultsAndSyncUnits(RhinoDoc.ActiveDoc);
 
             _typingTimer = new UITimer { Interval = 1.0 };
             _typingTimer.Elapsed += OnTypingTimerElapsed;
@@ -562,6 +556,13 @@ namespace CADacombs.Commands.Modeling.Curves
                 ToolTip = "Print detailed per-joint solver trace messages to Command History."
             };
 
+            _btnResetDefaults = new Button
+            {
+                Text = "Reset defaults",
+                ToolTip = "Restore all options and tolerances to their default values for the active document."
+            };
+            _btnResetDefaults.Click += OnResetDefaultsClicked;
+
             // --- BOTTOM PINNED CONTROLS ---
             _rblState = new RadioButtonList { Orientation = Orientation.Horizontal, Spacing = new Size(8, 0) };
             _rblState.Items.Add(new ListItem { Text = "Apply smoothing", Key = "On" });
@@ -629,6 +630,18 @@ namespace CADacombs.Commands.Modeling.Curves
                 b => CurvePreviewPalette.ShowNurbs = b);
 
             _chkDeleteInput = new CheckBox { Text = "Delete input", Checked = SmoothCrvJointsOptions.DeleteInput };
+
+            _chkDuplicateAttributes = new CheckBox
+            {
+                Text = "Duplicate attributes",
+                Checked = SmoothCrvJointsOptions.DuplicateAttributes,
+                Enabled = !(_chkDeleteInput.Checked ?? true),
+                ToolTip = "When Delete input is unchecked, copy the input curve's layer and object attributes to the new curve. When unchecked, use default attributes on the current layer."
+            };
+            _chkDeleteInput.CheckedChanged += (s, e) =>
+            {
+                _chkDuplicateAttributes.Enabled = !(_chkDeleteInput.Checked ?? false);
+            };
 
             // No fixed Width so OK and Cancel equally widen to fill the full dialog width
             _btnOk = new Button { Text = "OK", Enabled = false };
@@ -771,6 +784,12 @@ namespace CADacombs.Commands.Modeling.Curves
                 Items = { _btnReport, _chkReportToClipboard }
             };
 
+            var resetRow = new StackLayout
+            {
+                Orientation = Orientation.Horizontal,
+                Items = { _btnResetDefaults }
+            };
+
             var diagStack = new StackLayout
             {
                 Padding = new Padding(0, 3, 2, 4),
@@ -778,7 +797,9 @@ namespace CADacombs.Commands.Modeling.Curves
                 Items =
                 {
                     reportRow,
-                    _chkDebug
+                    _chkDebug,
+                    CreateCenteredHairline(),
+                    resetRow
                 }
             };
             _diagContent = diagStack;
@@ -895,7 +916,13 @@ namespace CADacombs.Commands.Modeling.Curves
                     new Panel { Height = 1, BackgroundColor = Colors.LightGrey },
                     previewBar,
                     new Panel { Height = 2 },
-                    _chkDeleteInput,
+                    new StackLayout
+                    {
+                        Orientation = Orientation.Horizontal,
+                        Spacing = 12,
+                        VerticalContentAlignment = VerticalAlignment.Center,
+                        Items = { _chkDeleteInput, _chkDuplicateAttributes }
+                    },
                     okCancelRow
                 }
             };
@@ -1047,7 +1074,75 @@ namespace CADacombs.Commands.Modeling.Curves
 
         private void OnOptionChanged(object sender, EventArgs e)
         {
+            if (_isSuppressingOptionEvents) return;
             UpdateControlStates();
+            UpdatePreview(true);
+        }
+
+        private void OnResetDefaultsClicked(object sender, EventArgs e)
+        {
+            _typingTimer.Stop();
+            SmoothCrvJointsOptions.ResetToDefaults(RhinoDoc.ActiveDoc);
+
+            int prec = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision : 4;
+
+            _isUpdatingTextProgrammatically = true;
+            _isSuppressingOptionEvents = true;
+            try
+            {
+                _initDevTolText = FormatUtils.FormatForInput(SmoothCrvJointsOptions.DevTol, prec);
+                _initPosTolText = FormatUtils.FormatForInput(SmoothCrvJointsOptions.PosTol, prec);
+                _initAngleTolText = FormatUtils.FormatForInput(SmoothCrvJointsOptions.SkipAngleTolDeg, prec);
+                _initCurvTolText = FormatUtils.FormatForInput(SmoothCrvJointsOptions.SkipCurvTolPct, prec);
+
+                _rblState.SelectedKey = "On";
+                _ddContinuity.SelectedIndex = Math.Max(0, Math.Min(2, SmoothCrvJointsOptions.ContinuityMode));
+                _ddOpenEnds.SelectedIndex = Math.Max(0, Math.Min(3, SmoothCrvJointsOptions.PreserveOpenEnds));
+
+                _txtMinKink.Text = SmoothCrvJointsOptions.MinKinkAngle.ToString("G");
+                _txtMinKink.BackgroundColor = Colors.White;
+
+                _ddLineMode.SelectedIndex = Math.Max(0, Math.Min(2, SmoothCrvJointsOptions.LineMode));
+                _ddArcMode.SelectedIndex = Math.Max(0, Math.Min(2, SmoothCrvJointsOptions.ArcMode));
+                _ddNurbsMode.SelectedIndex = Math.Max(0, Math.Min(2, SmoothCrvJointsOptions.NurbsMode));
+
+                _chkLimitDev.Checked = SmoothCrvJointsOptions.LimitCrvDev;
+                _txtDevTol.Text = _initDevTolText;
+                _txtDevTol.BackgroundColor = Colors.White;
+
+                _chkIncrAsNeeded.Checked = SmoothCrvJointsOptions.IncrAsNeeded != 2;
+                if (SmoothCrvJointsOptions.IncrAsNeeded == 1) _rbSpan.Checked = true;
+                else _rbDeg.Checked = true;
+
+                _chkPreventInflections.Checked = SmoothCrvJointsOptions.PreventExtraInflections;
+                _chkPreserveInternalCont.Checked = SmoothCrvJointsOptions.PreserveInternalContinuity;
+                if (SmoothCrvJointsOptions.MaxInternalContinuity == 3) _rbIntG3.Checked = true;
+                else _rbIntG2.Checked = true;
+
+                _chkSkipAtCont.Checked = SmoothCrvJointsOptions.SkipIfAlreadyAtContinuity;
+                _txtPosTol.Text = _initPosTolText;
+                _txtPosTol.BackgroundColor = Colors.White;
+                _txtAngleTol.Text = _initAngleTolText;
+                _txtAngleTol.BackgroundColor = Colors.White;
+                _txtCurvTol.Text = _initCurvTolText;
+                _txtCurvTol.BackgroundColor = Colors.White;
+
+                _txtPreviewThk.Text = SmoothCrvJointsOptions.PreviewThickness.ToString();
+                _txtPreviewThk.BackgroundColor = Colors.White;
+                _txtPreviewTimeout.Text = SmoothCrvJointsOptions.AutoPreviewTimeout.ToString();
+                _txtPreviewTimeout.BackgroundColor = Colors.White;
+
+                _chkDeleteInput.Checked = SmoothCrvJointsOptions.DeleteInput;
+                _chkDuplicateAttributes.Checked = SmoothCrvJointsOptions.DuplicateAttributes;
+            }
+            finally
+            {
+                _isSuppressingOptionEvents = false;
+                _isUpdatingTextProgrammatically = false;
+            }
+
+            UpdateControlStates();
+            SyncConduitSettings();
             UpdatePreview(true);
         }
 
@@ -1177,6 +1272,9 @@ namespace CADacombs.Commands.Modeling.Curves
             _txtAngleTol.Enabled = skipChecked;
             _txtCurvTol.Enabled = skipChecked && _ddContinuity.SelectedIndex >= 1;
             _chkDebug.Enabled = applyOn;
+
+            if (_chkDuplicateAttributes != null)
+                _chkDuplicateAttributes.Enabled = !(_chkDeleteInput?.Checked ?? true);
         }
 
         private bool ValidateTolerances()
@@ -1696,7 +1794,7 @@ namespace CADacombs.Commands.Modeling.Curves
             sb.AppendLine($"Doc      : AbsTol={docAbsTol:G} | AngleTol={docAngTol:G} deg | Units={units} | InputPolyCurves={_inputCurves.Count}");
             sb.AppendLine($"Main     : Mode={(_rblState.SelectedKey == "On" ? "Apply" : "Original")} | Continuity={SafeName(contNames, _ddContinuity.SelectedIndex)} | OpenEnds={SafeName(openEndNames, _ddOpenEnds.SelectedIndex)} | MinKink={_txtMinKink.Text} deg");
             sb.AppendLine($"Segments : Lines={SafeName(lineModeNames, _ddLineMode.SelectedIndex)} | Arcs={SafeName(arcModeNames, _ddArcMode.SelectedIndex)} | NURBS={SafeName(nurbsModeNames, _ddNurbsMode.SelectedIndex)}");
-            sb.AppendLine($"MaxDistDv: {OnOff(_chkLimitDev)} (DevTol={_txtDevTol.Text}) | DeleteInput={OnOff(_chkDeleteInput)} | Thk={GetPreviewThickness()} | T/O={GetPreviewTimeoutSec()}s");
+            sb.AppendLine($"MaxDistDv: {OnOff(_chkLimitDev)} (DevTol={_txtDevTol.Text}) | DeleteInput={OnOff(_chkDeleteInput)} (DupAttr={OnOff(_chkDuplicateAttributes)}) | Thk={GetPreviewThickness()} | T/O={GetPreviewTimeoutSec()}s");
             sb.AppendLine($"More     : Incr={incrNames[incrIdx]} | RejectInflections={OnOff(_chkPreventInflections)} | PreserveKnotCont={OnOff(_chkPreserveInternalCont)} (thru {(_rbIntG3.Checked ? "G3" : "G2")})");
             sb.AppendLine($"           SkipAtCont={OnOff(_chkSkipAtCont)} (Pos={_txtPosTol.Text}, Ang={_txtAngleTol.Text} deg, Curv={_txtCurvTol.Text}%) | Clipboard={OnOff(_chkReportToClipboard)} | DebugLog={OnOff(_chkDebug)}");
             sb.AppendLine($"Results  : PreviewPending={_previewPending} | Modified={_lastModifiedCount}/{_lastProcessedCount} | HasChanges={HasChanges} | MaxDev={FormatUtils.FormatForReport(MaxDeviation, prec)} ({MaxDeviation:E3})");
@@ -1770,6 +1868,7 @@ namespace CADacombs.Commands.Modeling.Curves
 
             SmoothCrvJointsOptions.ReportToClipboard = _chkReportToClipboard.Checked ?? true;
             SmoothCrvJointsOptions.DeleteInput = _chkDeleteInput.Checked ?? true;
+            SmoothCrvJointsOptions.DuplicateAttributes = _chkDuplicateAttributes.Checked ?? true;
             SmoothCrvJointsOptions.Debug = _chkDebug.Checked ?? false;
 
             if (this.Height >= this.MinimumSize.Height)

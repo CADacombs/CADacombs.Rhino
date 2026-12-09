@@ -64,11 +64,40 @@ namespace CADacombs.Core.Curves
             var res = TryConvertCore(
                 crvIn, targetDegrees, limitDev, devTol, preserveEnds, convertToNonrational,
                 includeLines, includeArcs, includeOtherConical, includeRational, includeBeziers,
-                debug, trackBestFailureDev: false);
+                debug, trackBestFailureDev: false, matchInputDegree: false);
             return (res.Bezier, res.Deviation, res.Log);
         }
 
-        // Detailed entry point for ccConvertCrvToBezier (reports deviation needed on failure and skipped status)
+        // 13-parameter fast entry point supporting MatchInputDegree (preserves fast early-rejection)
+        public static (NurbsCurve Bezier, double Deviation, string Log) TryConvert(
+            Curve crvIn, List<int> targetDegrees, bool limitDev, double devTol,
+            KnotRemovalUtils.PreserveEndType preserveEnds, bool convertToNonrational,
+            bool includeLines, bool includeArcs, bool includeOtherConical,
+            bool includeRational, bool includeBeziers, bool debug, bool matchInputDegree)
+        {
+            var res = TryConvertCore(
+                crvIn, targetDegrees, limitDev, devTol, preserveEnds, convertToNonrational,
+                includeLines, includeArcs, includeOtherConical, includeRational, includeBeziers,
+                debug, trackBestFailureDev: false, matchInputDegree: matchInputDegree);
+            return (res.Bezier, res.Deviation, res.Log);
+        }
+
+        /// <summary>
+        /// Returns true when crvIn is a rational NURBS representation of an exact conic section
+        /// (circular arc/circle, elliptical arc/ellipse, parabola, or hyperbola).
+        /// </summary>
+        public static bool IsRationalConic(Curve crvIn)
+        {
+            if (crvIn == null) return false;
+            NurbsCurve nc = crvIn as NurbsCurve;
+            if (nc == null || !nc.IsRational) return false;
+
+            return crvIn.IsArc(RhinoMath.ZeroTolerance) ||
+                   crvIn.IsEllipse(RhinoMath.ZeroTolerance) ||
+                   IsParabolaOrHyperbola(crvIn);
+        }
+
+        // Backward-compatible 12-parameter detailed entry point
         public static (NurbsCurve Bezier, double Deviation, bool WasSkipped, string Log) TryConvertDetailed(
             Curve crvIn, List<int> targetDegrees, bool limitDev, double devTol,
             KnotRemovalUtils.PreserveEndType preserveEnds, bool convertToNonrational,
@@ -78,34 +107,48 @@ namespace CADacombs.Core.Curves
             return TryConvertCore(
                 crvIn, targetDegrees, limitDev, devTol, preserveEnds, convertToNonrational,
                 includeLines, includeArcs, includeOtherConical, includeRational, includeBeziers,
-                debug, trackBestFailureDev: true);
+                debug, trackBestFailureDev: true, matchInputDegree: false);
+        }
+
+        // 13-parameter detailed entry point supporting MatchInputDegree
+        public static (NurbsCurve Bezier, double Deviation, bool WasSkipped, string Log) TryConvertDetailed(
+            Curve crvIn, List<int> targetDegrees, bool limitDev, double devTol,
+            KnotRemovalUtils.PreserveEndType preserveEnds, bool convertToNonrational,
+            bool includeLines, bool includeArcs, bool includeOtherConical,
+            bool includeRational, bool includeBeziers, bool debug, bool matchInputDegree)
+        {
+            return TryConvertCore(
+                crvIn, targetDegrees, limitDev, devTol, preserveEnds, convertToNonrational,
+                includeLines, includeArcs, includeOtherConical, includeRational, includeBeziers,
+                debug, trackBestFailureDev: true, matchInputDegree: matchInputDegree);
         }
 
         private static (NurbsCurve Bezier, double Deviation, bool WasSkipped, string Log) TryConvertCore(
             Curve crvIn, List<int> targetDegrees, bool limitDev, double devTol,
             KnotRemovalUtils.PreserveEndType preserveEnds, bool convertToNonrational,
             bool includeLines, bool includeArcs, bool includeOtherConical,
-            bool includeRational, bool includeBeziers, bool debug, bool trackBestFailureDev)
+            bool includeRational, bool includeBeziers, bool debug,
+            bool trackBestFailureDev, bool matchInputDegree)
         {
-            if (crvIn == null || targetDegrees == null || targetDegrees.Count == 0)
-                return (null, 0.0, true, "Input is null or no target degrees provided.");
+            if (crvIn == null)
+                return (null, 0.0, true, "Input is null.");
 
-            int minAllowedDeg = preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature ? 5 : 2;
-            var activeTargets = targetDegrees.Where(d => d >= minAllowedDeg).ToList();
-            if (activeTargets.Count == 0)
-                return (null, 0.0, true, $"No target degrees >= {minAllowedDeg} available for {preserveEnds}.");
+            if (!matchInputDegree && (targetDegrees == null || targetDegrees.Count == 0))
+                return (null, 0.0, true, "No target degrees provided.");
 
             StringBuilder log = new StringBuilder();
             Stopwatch sw = new Stopwatch();
             if (debug) sw.Start();
 
             var doc = RhinoDoc.ActiveDoc;
-            double docTol = doc != null ? doc.ModelAbsoluteTolerance : 1e-3;
-            double docAngRad = doc != null ? doc.ModelAngleToleranceRadians : RhinoMath.ToRadians(1.0);
-            double docRelTol = doc != null ? doc.ModelRelativeTolerance : 0.01;
+            double docTol = doc != null && doc.ModelAbsoluteTolerance > 0.0 ? doc.ModelAbsoluteTolerance : 1e-3;
+            double docAngRad = doc != null && doc.ModelAngleToleranceRadians > 0.0 ? doc.ModelAngleToleranceRadians : RhinoMath.ToRadians(1.0);
+            double docRelTol = doc != null && doc.ModelRelativeTolerance > 0.0 ? doc.ModelRelativeTolerance : 0.01;
 
             double activeDevTol = limitDev ? devTol : double.MaxValue;
             double distTol = Math.Max(1e-7, Math.Min(0.1 * activeDevTol, 0.1 * docTol));
+            double angTol = Math.Max(0.1 * docAngRad, 1e-6);
+            double curvTol = Math.Max(0.1 * docRelTol, 1e-6);
             double bestFailedDev = double.MaxValue;
 
             NurbsCurve ncIn = null;
@@ -113,7 +156,8 @@ namespace CADacombs.Core.Curves
 
             try
             {
-                // Mutually exclusive classification: once matched, either skip or proceed to conversion.
+                // 1. Mutually exclusive classification: once matched, either skip or proceed to conversion.
+                bool deferBezierSkipCheck = false;
                 if (crvIn is LineCurve || crvIn.IsLinear())
                 {
                     if (!includeLines) return (null, 0.0, true, "Skipped linear curve.");
@@ -136,9 +180,9 @@ namespace CADacombs.Core.Curves
                     {
                         if (!includeRational) return (null, 0.0, true, "Skipped rational curve.");
                     }
-                    else if (ncIn.SpanCount == 1 && activeTargets.Contains(ncIn.Degree))
+                    else if (ncIn.SpanCount == 1)
                     {
-                        if (!includeBeziers) return (null, 0.0, true, $"Already a degree {ncIn.Degree} Bezier.");
+                        deferBezierSkipCheck = true;
                     }
                 }
 
@@ -149,117 +193,161 @@ namespace CADacombs.Core.Curves
                     ownsNcIn = !ReferenceEquals(ncIn, crvIn);
                 }
 
-                int maxTarget = activeTargets.Max();
-                bool isAlreadyValidBezier = ncIn.SpanCount == 1 && (!convertToNonrational || !ncIn.IsRational);
-                bool canUseKnotRemoval = ncIn.SpanCount > 1 && (!convertToNonrational || !ncIn.IsRational);
+                // 2. Resolve active target degrees
+                int minAllowedDeg = preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature
+                    ? 5
+                    : (matchInputDegree && ncIn.Degree == 1 ? 1 : 2);
 
-                // 1. HOISTED KNOT REMOVAL: Only for multi-span curves that don't require rational-to-nonrational conversion.
-                if (canUseKnotRemoval && ncIn.Degree >= minAllowedDeg && ncIn.Degree <= maxTarget)
+                List<int> activeTargets;
+                if (matchInputDegree)
                 {
-                    long t0 = sw.ElapsedMilliseconds;
-                    var optResult = KnotRemovalUtils.OptimizeKnots(ncIn, activeDevTol, preserveEnds, debug);
-
-                    if (optResult.OptimizedCurve != null && optResult.OptimizedCurve.SpanCount == 1 && optResult.MaxDeviation <= activeDevTol)
-                    {
-                        var successfulCurve = (ReferenceEquals(optResult.OptimizedCurve, ncIn) || ReferenceEquals(optResult.OptimizedCurve, crvIn))
-                            ? (NurbsCurve)optResult.OptimizedCurve.DuplicateCurve()
-                            : optResult.OptimizedCurve;
-                        if (activeTargets.Contains(ncIn.Degree))
-                        {
-                            if (debug) log.AppendLine($"Hoisted knot removal succeeded in {sw.ElapsedMilliseconds - t0}ms. Dev: {optResult.MaxDeviation:E3}");
-                            return (successfulCurve, optResult.MaxDeviation, false, log.ToString());
-                        }
-                        else
-                        {
-                            int nextAllowed = activeTargets.Where(d => d > ncIn.Degree).Min();
-                            successfulCurve.IncreaseDegree(nextAllowed);
-                            if (debug) log.AppendLine($"Hoisted knot removal + Elevation to {nextAllowed} succeeded in {sw.ElapsedMilliseconds - t0}ms. Dev: {optResult.MaxDeviation:E3}");
-                            return (successfulCurve, optResult.MaxDeviation, false, log.ToString());
-                        }
-                    }
-
-                    if (optResult.OptimizedCurve != null &&
-                        !ReferenceEquals(optResult.OptimizedCurve, ncIn) &&
-                        !ReferenceEquals(optResult.OptimizedCurve, crvIn))
-                    {
-                        optResult.OptimizedCurve.Dispose();
-                    }
+                    if (ncIn.Degree < minAllowedDeg)
+                        return (null, 0.0, true, $"Input degree {ncIn.Degree} is below minimum degree {minAllowedDeg} required for {preserveEnds}.");
+                    activeTargets = new List<int> { ncIn.Degree };
+                }
+                else
+                {
+                    activeTargets = targetDegrees
+                        .Where(d => d >= minAllowedDeg)
+                        .Distinct()
+                        .OrderBy(d => d)
+                        .ToList();
+                    if (activeTargets.Count == 0)
+                        return (null, 0.0, true, $"No target degrees >= {minAllowedDeg} available for {preserveEnds}.");
                 }
 
-                // 2. Ascending Fallback Loop (minAllowedDeg to maxTarget)
-                int maxLoopDeg = isAlreadyValidBezier ? Math.Min(maxTarget, ncIn.Degree - 1) : maxTarget;
+                if (deferBezierSkipCheck && activeTargets.Contains(ncIn.Degree) && !includeBeziers)
+                    return (null, 0.0, true, $"Already a degree {ncIn.Degree} Bezier.");
+
+                bool isAlreadyValidBezier = ncIn.SpanCount == 1 && (!convertToNonrational || !ncIn.IsRational);
+                if (matchInputDegree && isAlreadyValidBezier)
+                    return (null, 0.0, true, $"Already a valid degree {ncIn.Degree} Bezier.");
+
+                int maxTarget = activeTargets.Max();
+                bool canUseKnotRemoval = ncIn.SpanCount > 1 && (!convertToNonrational || !ncIn.IsRational);
                 bool preserveTans = preserveEnds != KnotRemovalUtils.PreserveEndType.None;
                 bool allowEarlyReject = !trackBestFailureDev;
 
-                for (int deg = minAllowedDeg; deg <= maxLoopDeg; deg++)
-                {
-                    // Skip only if Hoisted Knot Removal already attempted this exact degree
-                    if (canUseKnotRemoval && deg == ncIn.Degree) continue;
+                int loopStartDeg = matchInputDegree ? ncIn.Degree : minAllowedDeg;
+                int maxLoopDeg = matchInputDegree
+                    ? ncIn.Degree
+                    : (isAlreadyValidBezier ? Math.Min(maxTarget, ncIn.Degree - 1) : maxTarget);
 
-                    // If crvIn is already a valid Bezier, do not evaluate an unrequested intermediate degree `deg`
-                    // whose next enabled target degree would just elevate back to (>=) ncIn.Degree.
-                    if (isAlreadyValidBezier && !activeTargets.Contains(deg))
+                // 3. Ascending Degree Loop: at each degree `deg`, all applicable methods compete
+                //    (Knot Removal when deg == ncIn.Degree, Analytical Cubic/G2 Fit, and Native Rebuild),
+                //    selecting the valid single-span candidate with the least deviation.
+                for (int deg = loopStartDeg; deg <= maxLoopDeg; deg++)
+                {
+                    if (!matchInputDegree && isAlreadyValidBezier && !activeTargets.Contains(deg))
                     {
                         int nextForDeg = activeTargets.Where(d => d > deg).Min();
                         if (nextForDeg >= ncIn.Degree)
                             continue;
                     }
 
-                    NurbsCurve successfulCurve = null;
-                    double successfulDev = 0.0;
-                    string logMsg = "";
+                    NurbsCurve bestAtDeg = null;
+                    double bestAtDegDev = double.MaxValue;
+                    string bestAtDegLog = "";
 
-                    // Cubic Bulge-Fit (only reached when minAllowedDeg <= 3, i.e., not Curvature)
-                    if (deg == 3)
+                    void ConsiderDegreeCandidate(NurbsCurve cand, double candDev, string candLog)
                     {
-                        long t1 = sw.ElapsedMilliseconds;
-                        var cubic = TryCubicBulgeFit(crvIn, distTol, activeDevTol, out double cubicDev, allowEarlyReject);
-                        if (cubic != null)
+                        if (cand == null) return;
+
+                        if (candDev <= activeDevTol)
                         {
-                            if (cubicDev <= activeDevTol)
+                            if (candDev < bestAtDegDev)
                             {
-                                successfulCurve = cubic;
-                                successfulDev = cubicDev;
-                                logMsg = $"Cubic Fit succeeded in {sw.ElapsedMilliseconds - t1}ms. Dev: {successfulDev:E3}";
+                                bestAtDeg?.Dispose();
+                                bestAtDeg = cand;
+                                bestAtDegDev = candDev;
+                                bestAtDegLog = candLog;
                             }
                             else
                             {
-                                if (trackBestFailureDev && cubicDev < bestFailedDev)
-                                    bestFailedDev = cubicDev;
-                                cubic.Dispose();
+                                cand.Dispose();
                             }
                         }
-                    }
-                    else if (preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature && deg >= 5)
-                    {
-                        long tG2 = sw.ElapsedMilliseconds;
-                        var g2Bez = TryG2BezierFit(crvIn, deg, distTol, activeDevTol, docAngRad, docRelTol, out double g2Dev, allowEarlyReject);
-                        if (g2Bez != null)
+                        else
                         {
-                            if (g2Dev <= activeDevTol)
+                            if (trackBestFailureDev && candDev < bestFailedDev)
+                                bestFailedDev = candDev;
+                            cand.Dispose();
+                        }
+                    }
+
+                    // Method A: Same-Degree Knot Removal (when multi-span and deg == ncIn.Degree)
+                    bool exactKnotCollapse = false;
+                    if (canUseKnotRemoval && deg == ncIn.Degree)
+                    {
+                        long t0 = sw.ElapsedMilliseconds;
+                        double krTol = trackBestFailureDev ? double.MaxValue : activeDevTol;
+                        var optResult = KnotRemovalUtils.OptimizeKnots(ncIn, krTol, preserveEnds, debug);
+
+                        if (optResult.OptimizedCurve != null)
+                        {
+                            bool isNewInst = !ReferenceEquals(optResult.OptimizedCurve, ncIn) &&
+                                             !ReferenceEquals(optResult.OptimizedCurve, crvIn);
+
+                            if (optResult.OptimizedCurve.IsValid &&
+                                optResult.OptimizedCurve.SpanCount == 1 &&
+                                (!convertToNonrational || !optResult.OptimizedCurve.IsRational) &&
+                                VerifyBezierEndContinuity(crvIn, optResult.OptimizedCurve, preserveEnds, angTol, curvTol) &&
+                                Curve.GetDistancesBetweenCurves(crvIn, optResult.OptimizedCurve, distTol, out double krDev, out _, out _, out _, out _, out _))
                             {
-                                successfulCurve = g2Bez;
-                                successfulDev = g2Dev;
-                                logMsg = $"G2 Bezier deg {deg} fit succeeded in {sw.ElapsedMilliseconds - tG2}ms. Dev: {successfulDev:E3}";
+                                NurbsCurve krCand = isNewInst
+                                    ? optResult.OptimizedCurve
+                                    : (NurbsCurve)optResult.OptimizedCurve.DuplicateCurve();
+                                isNewInst = false; // ownership transferred to ConsiderDegreeCandidate
+
+                                ConsiderDegreeCandidate(
+                                    krCand, krDev,
+                                    $"Knot removal deg {deg} succeeded in {sw.ElapsedMilliseconds - t0}ms. Dev: {krDev:E3}");
+
+                                if (bestAtDeg != null && limitDev && bestAtDegDev <= Math.Max(1e-7, 0.02 * activeDevTol))
+                                    exactKnotCollapse = true;
                             }
-                            else
+
+                            if (isNewInst)
+                                optResult.OptimizedCurve.Dispose();
+                        }
+                    }
+
+                    // Method B: Analytical Cubic Bulge Fit (deg == 3) or G2 Bezier Fit (Curvature, deg >= 5)
+                    if (!exactKnotCollapse)
+                    {
+                        if (deg == 3 && preserveEnds != KnotRemovalUtils.PreserveEndType.Curvature)
+                        {
+                            long t1 = sw.ElapsedMilliseconds;
+                            var cubic = TryCubicBulgeFit(crvIn, distTol, activeDevTol, out double cubicDev, allowEarlyReject);
+                            if (cubic != null)
                             {
-                                if (trackBestFailureDev && g2Dev < bestFailedDev)
-                                    bestFailedDev = g2Dev;
-                                g2Bez.Dispose();
+                                ConsiderDegreeCandidate(
+                                    cubic, cubicDev,
+                                    $"Cubic Fit succeeded in {sw.ElapsedMilliseconds - t1}ms. Dev: {cubicDev:E3}");
+                            }
+                        }
+                        else if (preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature && deg >= 5)
+                        {
+                            long tG2 = sw.ElapsedMilliseconds;
+                            var g2Bez = TryG2BezierFit(crvIn, deg, distTol, activeDevTol, docAngRad, docRelTol, out double g2Dev, allowEarlyReject);
+                            if (g2Bez != null)
+                            {
+                                ConsiderDegreeCandidate(
+                                    g2Bez, g2Dev,
+                                    $"G2 Bezier deg {deg} fit succeeded in {sw.ElapsedMilliseconds - tG2}ms. Dev: {g2Dev:E3}");
                             }
                         }
                     }
 
-                    // Native Rebuild Fallback (always produces a non-rational NurbsCurve)
-                    if (successfulCurve == null)
+                    // Method C: Native OpenNURBS Rebuild (competes whenever no exact collapse or alternative fit may improve)
+                    if (!exactKnotCollapse)
                     {
                         long t2 = sw.ElapsedMilliseconds;
                         var rebuilt = ncIn.Rebuild(deg + 1, deg, preserveTans);
                         if (rebuilt != null && rebuilt.IsValid)
                         {
-                            bool endCondPassed = true;
-                            if (preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature)
+                            bool endCondPassed = rebuilt.SpanCount == 1 && (!convertToNonrational || !rebuilt.IsRational);
+                            if (endCondPassed && preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature)
                             {
                                 bool startOk = rebuilt.SetEndCondition(false, NurbsCurve.NurbsCurveEndConditionType.Curvature,
                                     rebuilt.PointAtStart, crvIn.TangentAtStart, crvIn.CurvatureAt(crvIn.Domain.T0));
@@ -268,80 +356,47 @@ namespace CADacombs.Core.Curves
                                 endCondPassed = startOk && endOk && rebuilt.SpanCount == 1 && (!convertToNonrational || !rebuilt.IsRational);
                             }
 
-                            if (endCondPassed && Curve.GetDistancesBetweenCurves(crvIn, rebuilt, distTol, out double dev, out _, out _, out _, out _, out _))
+                            if (endCondPassed &&
+                                VerifyBezierEndContinuity(crvIn, rebuilt, preserveEnds, 0.1 * docAngRad, Math.Max(0.1 * docRelTol, RhinoMath.ZeroTolerance)) &&
+                                Curve.GetDistancesBetweenCurves(crvIn, rebuilt, distTol, out double rebDev, out _, out _, out _, out _, out _))
                             {
-                                bool shouldCheckContinuity = (dev <= activeDevTol) || (trackBestFailureDev && dev < bestFailedDev);
-                                if (shouldCheckContinuity)
-                                {
-                                    bool continuityPassed = true;
-                                    if (preserveTans)
-                                    {
-                                        double angTol = 0.1 * docAngRad;
-                                        if (Vector3d.VectorAngle(crvIn.TangentAtStart, rebuilt.TangentAtStart) > angTol ||
-                                            Vector3d.VectorAngle(crvIn.TangentAtEnd, rebuilt.TangentAtEnd) > angTol)
-                                        {
-                                            continuityPassed = false;
-                                        }
-                                    }
-
-                                    if (continuityPassed && preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature)
-                                    {
-                                        double curvTol = Math.Max(0.1 * docRelTol, RhinoMath.ZeroTolerance);
-                                        if (!CurvatureMatches(crvIn.CurvatureAt(crvIn.Domain.T0), rebuilt.CurvatureAt(rebuilt.Domain.T0), curvTol) ||
-                                            !CurvatureMatches(crvIn.CurvatureAt(crvIn.Domain.T1), rebuilt.CurvatureAt(rebuilt.Domain.T1), curvTol))
-                                        {
-                                            continuityPassed = false;
-                                        }
-                                    }
-
-                                    if (continuityPassed)
-                                    {
-                                        if (dev <= activeDevTol)
-                                        {
-                                            successfulCurve = rebuilt;
-                                            successfulDev = dev;
-                                            rebuilt = null;
-                                            logMsg = $"Rebuild deg {deg} succeeded in {sw.ElapsedMilliseconds - t2}ms. Dev: {successfulDev:E3}";
-                                        }
-                                        else
-                                        {
-                                            bestFailedDev = dev;
-                                        }
-                                    }
-                                }
+                                NurbsCurve rebCand = rebuilt;
+                                rebuilt = null;
+                                ConsiderDegreeCandidate(
+                                    rebCand, rebDev,
+                                    $"Rebuild deg {deg} succeeded in {sw.ElapsedMilliseconds - t2}ms. Dev: {rebDev:E3}");
                             }
                         }
                         rebuilt?.Dispose();
                     }
 
-                    if (successfulCurve != null)
+                    if (bestAtDeg != null)
                     {
                         if (activeTargets.Contains(deg))
                         {
-                            if (debug) log.AppendLine(logMsg);
-                            return (successfulCurve, successfulDev, false, log.ToString());
+                            if (debug) log.AppendLine(bestAtDegLog);
+                            return (bestAtDeg, bestAtDegDev, false, log.ToString());
                         }
                         else
                         {
                             int nextAllowed = activeTargets.Where(d => d > deg).Min();
-                            // Never elevate back to or above an already-valid Bezier's own degree during reduction
                             if (isAlreadyValidBezier && nextAllowed >= ncIn.Degree)
                             {
-                                successfulCurve.Dispose();
+                                bestAtDeg.Dispose();
                                 continue;
                             }
 
-                            successfulCurve.IncreaseDegree(nextAllowed);
-                            if (debug) log.AppendLine(logMsg + $" -> Elevated to Degree {nextAllowed}");
-                            return (successfulCurve, successfulDev, false, log.ToString());
+                            bestAtDeg.IncreaseDegree(nextAllowed);
+                            if (debug) log.AppendLine(bestAtDegLog + $" -> Elevated to Degree {nextAllowed}");
+                            return (bestAtDeg, bestAtDegDev, false, log.ToString());
                         }
                     }
                 }
 
-                // 3. Exact Degree Elevation for existing valid Beziers whose degree isn't in targetDegrees
-                if (isAlreadyValidBezier)
+                // 4. Exact Degree Elevation for existing valid Beziers whose degree isn't in targetDegrees
+                if (!matchInputDegree && isAlreadyValidBezier)
                 {
-                    if (targetDegrees.Contains(ncIn.Degree))
+                    if (activeTargets.Contains(ncIn.Degree))
                     {
                         if (debug) log.AppendLine($"Already a valid degree {ncIn.Degree} Bezier; no lower target degree met tolerance.");
                         double failDev = (trackBestFailureDev && bestFailedDev < double.MaxValue) ? bestFailedDev : 0.0;
@@ -361,23 +416,6 @@ namespace CADacombs.Core.Curves
                     }
                 }
 
-                // 4. Failure deviation measurement for hoisted knot removal path (only when requested on failure)
-                if (trackBestFailureDev && canUseKnotRemoval && ncIn.Degree >= minAllowedDeg && ncIn.Degree <= maxTarget)
-                {
-                    var optUnbounded = KnotRemovalUtils.OptimizeKnots(ncIn, double.MaxValue, preserveEnds, false);
-                    if (optUnbounded.OptimizedCurve != null)
-                    {
-                        if (optUnbounded.OptimizedCurve.SpanCount == 1 && optUnbounded.MaxDeviation < bestFailedDev)
-                            bestFailedDev = optUnbounded.MaxDeviation;
-
-                        if (!ReferenceEquals(optUnbounded.OptimizedCurve, ncIn) &&
-                            !ReferenceEquals(optUnbounded.OptimizedCurve, crvIn))
-                        {
-                            optUnbounded.OptimizedCurve.Dispose();
-                        }
-                    }
-                }
-
                 if (debug) { sw.Stop(); log.AppendLine($"Total process failed after {sw.ElapsedMilliseconds}ms."); }
                 double outFailDev = (trackBestFailureDev && bestFailedDev < double.MaxValue) ? bestFailedDev : 0.0;
                 return (null, outFailDev, false, log.ToString());
@@ -386,6 +424,36 @@ namespace CADacombs.Core.Curves
             {
                 if (ownsNcIn) ncIn?.Dispose();
             }
+        }
+
+        private static bool VerifyBezierEndContinuity(
+            Curve crvIn,
+            NurbsCurve cand,
+            KnotRemovalUtils.PreserveEndType preserveEnds,
+            double angTolRad,
+            double curvRelTol)
+        {
+            if (cand == null) return false;
+
+            if (preserveEnds != KnotRemovalUtils.PreserveEndType.None)
+            {
+                if (Vector3d.VectorAngle(crvIn.TangentAtStart, cand.TangentAtStart) > angTolRad ||
+                    Vector3d.VectorAngle(crvIn.TangentAtEnd, cand.TangentAtEnd) > angTolRad)
+                {
+                    return false;
+                }
+            }
+
+            if (preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature)
+            {
+                if (!CurvatureMatches(crvIn.CurvatureAt(crvIn.Domain.T0), cand.CurvatureAt(cand.Domain.T0), curvRelTol) ||
+                    !CurvatureMatches(crvIn.CurvatureAt(crvIn.Domain.T1), cand.CurvatureAt(cand.Domain.T1), curvRelTol))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         private static bool IsParabolaOrHyperbola(Curve crvIn)

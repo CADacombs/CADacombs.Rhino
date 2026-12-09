@@ -29,6 +29,8 @@ namespace CADacombs.Commands.Modeling.Curves
         protected override Result RunCommand(RhinoDoc doc, RunMode mode)
         {
             SmoothCrvJointsOptions.Load(this.Settings);
+            if (SmoothCrvJointsOptions.EnsureDefaultsAndSyncUnits(doc))
+                SmoothCrvJointsOptions.Save(this.Settings);
 
             if (mode == RunMode.Interactive)
             {
@@ -100,14 +102,21 @@ namespace CADacombs.Commands.Modeling.Curves
                 var optLimitDev = new OptionToggle(SmoothCrvJointsOptions.LimitCrvDev, "No", "Yes");
                 var optDevTol = new OptionDouble(SmoothCrvJointsOptions.DevTol);
                 go.AddOptionToggle("LimitDev", ref optLimitDev);
+                int idxPresets = -1;
                 if (SmoothCrvJointsOptions.LimitCrvDev)
                 {
                     go.AddOptionDouble("MaxDistDev", ref optDevTol);
+                    idxPresets = go.AddOption("DevTolPresets");
                 }
 
                 var optDeleteInput = new OptionToggle(SmoothCrvJointsOptions.DeleteInput, "No", "Yes");
+                var optDupAttrs = new OptionToggle(SmoothCrvJointsOptions.DuplicateAttributes, "No", "Yes");
                 var optDebug = new OptionToggle(SmoothCrvJointsOptions.Debug, "No", "Yes");
                 go.AddOptionToggle("DeleteInput", ref optDeleteInput);
+                if (!SmoothCrvJointsOptions.DeleteInput)
+                {
+                    go.AddOptionToggle("DuplicateAttributes", ref optDupAttrs);
+                }
                 go.AddOptionToggle("Debug", ref optDebug);
 
                 int idxDialog = go.AddOption("Dialog");
@@ -118,7 +127,7 @@ namespace CADacombs.Commands.Modeling.Curves
                 {
                     double num = go.Number();
                     SmoothCrvJointsOptions.LimitCrvDev = true;
-                    SmoothCrvJointsOptions.DevTol = num > 0.0 ? num : SmoothCrvJointsOptions.GetDefaultDevTol();
+                    SmoothCrvJointsOptions.DevTol = num > 0.0 ? num : SmoothCrvJointsOptions.GetDefaultDevTol(doc);
                     SmoothCrvJointsOptions.Save(this.Settings);
                     continue;
                 }
@@ -131,13 +140,23 @@ namespace CADacombs.Commands.Modeling.Curves
                         return RunInteractive(doc);
                     }
 
+                    if (idxPresets != -1 && opt.Index == idxPresets)
+                    {
+                        if (CurveConvertUtils.RunDevTolPresetsMenu(doc, out double presetTol))
+                        {
+                            SmoothCrvJointsOptions.DevTol = presetTol;
+                            SmoothCrvJointsOptions.Save(this.Settings);
+                        }
+                        continue;
+                    }
+
                     if (opt.Index == idxContinuity) SmoothCrvJointsOptions.ContinuityMode = opt.CurrentListOptionIndex;
                     else if (opt.Index == idxOpenEnds) SmoothCrvJointsOptions.PreserveOpenEnds = opt.CurrentListOptionIndex;
                     else if (opt.Index == idxLineMode) SmoothCrvJointsOptions.LineMode = opt.CurrentListOptionIndex;
                     else if (opt.Index == idxArcMode) SmoothCrvJointsOptions.ArcMode = opt.CurrentListOptionIndex;
                     else if (opt.Index == idxNurbsMode) SmoothCrvJointsOptions.NurbsMode = opt.CurrentListOptionIndex;
 
-                    ApplyCliOptionValues(optMinKink, optLimitDev, optDevTol, optDeleteInput, optDebug);
+                    ApplyCliOptionValues(doc, optMinKink, optLimitDev, optDevTol, optDeleteInput, optDupAttrs, optDebug);
                     SmoothCrvJointsOptions.Save(this.Settings);
                     continue;
                 }
@@ -252,10 +271,12 @@ namespace CADacombs.Commands.Modeling.Curves
         }
 
         private static void ApplyCliOptionValues(
+            RhinoDoc doc,
             OptionDouble optMinKink,
             OptionToggle optLimitDev,
             OptionDouble optDevTol,
             OptionToggle optDeleteInput,
+            OptionToggle optDupAttrs,
             OptionToggle optDebug)
         {
             SmoothCrvJointsOptions.MinKinkAngle = optMinKink.CurrentValue > 0.0
@@ -265,9 +286,10 @@ namespace CADacombs.Commands.Modeling.Curves
             SmoothCrvJointsOptions.LimitCrvDev = optLimitDev.CurrentValue;
             SmoothCrvJointsOptions.DevTol = optDevTol.CurrentValue > 0.0
                 ? optDevTol.CurrentValue
-                : SmoothCrvJointsOptions.GetDefaultDevTol();
+                : SmoothCrvJointsOptions.GetDefaultDevTol(doc);
 
             SmoothCrvJointsOptions.DeleteInput = optDeleteInput.CurrentValue;
+            SmoothCrvJointsOptions.DuplicateAttributes = optDupAttrs.CurrentValue;
             SmoothCrvJointsOptions.Debug = optDebug.CurrentValue;
         }
 
@@ -299,7 +321,18 @@ namespace CADacombs.Commands.Modeling.Curves
             }
             else
             {
-                Guid g1 = doc.Objects.AddCurve(newCrv);
+                ObjectAttributes attrs;
+                if (SmoothCrvJointsOptions.DuplicateAttributes && objRef.Object()?.Attributes != null)
+                {
+                    attrs = objRef.Object().Attributes.Duplicate();
+                }
+                else
+                {
+                    attrs = doc.CreateDefaultAttributes();
+                    attrs.LayerIndex = doc.Layers.CurrentLayerIndex;
+                }
+
+                Guid g1 = doc.Objects.AddCurve(newCrv, attrs);
                 if (g1 != Guid.Empty)
                 {
                     if (SmoothCrvJointsOptions.Echo) RhinoApp.WriteLine("Curve was added.");

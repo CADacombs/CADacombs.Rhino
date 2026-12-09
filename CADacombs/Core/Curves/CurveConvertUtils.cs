@@ -254,10 +254,14 @@ namespace CADacombs.Core.Curves
         }
 
         /// <summary>
-        /// Builds a flat, un-nested PolyCurve from an ordered list of segment curves.
+        /// Builds a flat, un-nested PolyCurve from an ordered list of segment curves,
+        /// optionally restoring closure when the source PolyCurve was closed.
         /// Does not take ownership of the input list curves (caller should still dispose them).
         /// </summary>
-        public static PolyCurve BuildFlatPolyCurve(IReadOnlyList<Curve> segments)
+        public static PolyCurve BuildFlatPolyCurve(
+            IReadOnlyList<Curve> segments,
+            bool ensureClosed = false,
+            double closeTolerance = 0.0)
         {
             if (segments == null || segments.Count == 0)
                 return null;
@@ -274,6 +278,16 @@ namespace CADacombs.Core.Curves
             }
 
             poly.RemoveNesting();
+
+            if (ensureClosed && !poly.IsClosed)
+            {
+                double tol = closeTolerance > 0.0
+                    ? closeTolerance
+                    : Math.Max(GetDocAbsTol(RhinoDoc.ActiveDoc), 1e-6);
+                if (poly.PointAtStart.DistanceTo(poly.PointAtEnd) <= tol)
+                    poly.MakeClosed(tol);
+            }
+
             if (!poly.IsValid)
             {
                 poly.Dispose();

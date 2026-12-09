@@ -9,6 +9,9 @@ namespace CADacombs.Core.Curves
         public static Point? WindowLocation { get; set; } = null;
         public static int WindowHeight { get; set; } = -1;
 
+        public static UnitSystem LastUnitSystem { get; set; } = UnitSystem.Unset;
+        public static double LastMetersPerUnit { get; set; } = 0.0;
+
         // 0: G1, 1: G2WithG1Fallback, 2: G2Only
         public static int ContinuityMode { get; set; } = 0;
 
@@ -48,6 +51,7 @@ namespace CADacombs.Core.Curves
 
         public static bool ReportToClipboard { get; set; } = true;
         public static bool DeleteInput { get; set; } = true;
+        public static bool DuplicateAttributes { get; set; } = true;
 
         public static bool Echo { get; set; } = true;
         public static bool Debug { get; set; } = false;
@@ -55,13 +59,109 @@ namespace CADacombs.Core.Curves
         public static double GetDefaultPosTol() => RhinoMath.ZeroTolerance;
         public static double GetDefaultAngleTolDeg() => MatchCrvOptions.DefaultAngleTolDeg;
         public static double GetDefaultCurvMagTolPct() => MatchCrvOptions.DefaultCurvatureMagTolPct;
-        public static double GetDefaultDevTol() =>
-            RhinoDoc.ActiveDoc != null && RhinoDoc.ActiveDoc.ModelAbsoluteTolerance > 0.0
-                ? 0.1 * RhinoDoc.ActiveDoc.ModelAbsoluteTolerance
-                : 1e-4;
+        public static double GetDefaultDevTol(RhinoDoc doc = null)
+            => CurveConvertUtils.GetDefaultDevTol(doc);
+
+        /// <summary>
+        /// Rescales any initialized sticky distance tolerances when the active document's unit system
+        /// changes, and initializes any unset tolerances from the active document.
+        /// </summary>
+        public static bool EnsureDefaultsAndSyncUnits(RhinoDoc doc = null)
+        {
+            RhinoDoc active = doc ?? RhinoDoc.ActiveDoc;
+            bool rescaled = false;
+
+            double scale = CurveConvertUtils.GetUnitScaleForDocument(
+                LastUnitSystem, LastMetersPerUnit, active,
+                out UnitSystem curUnits, out double curMpu);
+
+            bool unitChanged = LastUnitSystem != UnitSystem.Unset &&
+                               LastUnitSystem != UnitSystem.None &&
+                               curUnits != UnitSystem.Unset &&
+                               curUnits != UnitSystem.None &&
+                               ((LastUnitSystem != curUnits) ||
+                                (curUnits == UnitSystem.CustomUnits &&
+                                 Math.Abs(LastMetersPerUnit - curMpu) > 1e-12 * Math.Max(1.0, curMpu)));
+
+            if (unitChanged && Math.Abs(scale - 1.0) > 1e-12)
+            {
+                if (DevTol > 0.0)
+                    DevTol = CurveConvertUtils.CleanScaledDouble(DevTol * scale);
+
+                // Keep RhinoMath.ZeroTolerance exact as a unitless floating-point zero threshold,
+                // while rescaling any user-specified physical position tolerance.
+                if (PosTol > 10.0 * RhinoMath.ZeroTolerance)
+                    PosTol = CurveConvertUtils.CleanScaledDouble(PosTol * scale);
+
+                rescaled = true;
+            }
+
+            if (DevTol <= 0.0)
+                DevTol = GetDefaultDevTol(active);
+            if (PosTol <= 0.0)
+                PosTol = GetDefaultPosTol();
+            if (SkipAngleTolDeg <= 0.0)
+                SkipAngleTolDeg = GetDefaultAngleTolDeg();
+            if (SkipCurvTolPct <= 0.0)
+                SkipCurvTolPct = GetDefaultCurvMagTolPct();
+            if (MinKinkAngle <= 0.0)
+                MinKinkAngle = 5.0;
+
+            if (curUnits != UnitSystem.Unset)
+            {
+                LastUnitSystem = curUnits;
+                LastMetersPerUnit = curMpu;
+            }
+
+            return rescaled;
+        }
+
+        public static void ResetToDefaults(RhinoDoc doc = null)
+        {
+            RhinoDoc active = doc ?? RhinoDoc.ActiveDoc;
+
+            ContinuityMode = 0;
+            PreserveOpenEnds = 2;
+            MinKinkAngle = 5.0;
+
+            LineMode = 1;
+            ArcMode = 1;
+            NurbsMode = 2;
+
+            LimitCrvDev = false;
+            DevTol = GetDefaultDevTol(active);
+
+            IncrAsNeeded = 0;
+            PreventExtraInflections = true;
+            PreserveInternalContinuity = true;
+            MaxInternalContinuity = 2;
+
+            SkipIfAlreadyAtContinuity = true;
+            PosTol = GetDefaultPosTol();
+            SkipAngleTolDeg = GetDefaultAngleTolDeg();
+            SkipCurvTolPct = GetDefaultCurvMagTolPct();
+
+            DeleteInput = true;
+            DuplicateAttributes = true;
+
+            PreviewThickness = 5;
+            AutoPreviewTimeout = 3;
+
+            CurveConvertUtils.CaptureDocumentUnits(active, out UnitSystem curUnits, out double curMpu);
+            LastUnitSystem = curUnits;
+            LastMetersPerUnit = curMpu;
+        }
 
         public static void Load(Rhino.PersistentSettings settings)
         {
+            int savedUnits = settings.GetInteger("SmoothJoints_LastUnitSystem", (int)LastUnitSystem);
+            LastUnitSystem = (savedUnits >= byte.MinValue &&
+                              savedUnits <= byte.MaxValue &&
+                              Enum.IsDefined(typeof(UnitSystem), (byte)savedUnits))
+                ? (UnitSystem)savedUnits
+                : UnitSystem.Unset;
+            LastMetersPerUnit = settings.GetDouble("SmoothJoints_LastMetersPerUnit", LastMetersPerUnit);
+
             ContinuityMode = Math.Max(0, Math.Min(2, settings.GetInteger("SmoothJoints_ContinuityMode", ContinuityMode)));
 
             MinKinkAngle = settings.GetDouble("SmoothJoints_MinKinkAngle", MinKinkAngle);
@@ -97,6 +197,7 @@ namespace CADacombs.Core.Curves
             AutoPreviewTimeout = Math.Max(1, Math.Min(60, settings.GetInteger("SmoothJoints_AutoPreviewTimeout", AutoPreviewTimeout)));
 
             DeleteInput = settings.GetBool("SmoothJoints_DeleteInput", DeleteInput);
+            DuplicateAttributes = settings.GetBool("SmoothJoints_DuplicateAttributes", DuplicateAttributes);
 
             int x = settings.GetInteger("SmoothJoints_WindowX", -1);
             int y = settings.GetInteger("SmoothJoints_WindowY", -1);
@@ -107,6 +208,9 @@ namespace CADacombs.Core.Curves
 
         public static void Save(Rhino.PersistentSettings settings)
         {
+            settings.SetInteger("SmoothJoints_LastUnitSystem", (int)LastUnitSystem);
+            settings.SetDouble("SmoothJoints_LastMetersPerUnit", LastMetersPerUnit);
+
             settings.SetInteger("SmoothJoints_ContinuityMode", ContinuityMode);
             settings.SetDouble("SmoothJoints_MinKinkAngle", MinKinkAngle);
             settings.SetBool("SmoothJoints_SkipIfAlready", SkipIfAlreadyAtContinuity);
@@ -129,6 +233,7 @@ namespace CADacombs.Core.Curves
             settings.SetInteger("SmoothJoints_AutoPreviewTimeout", AutoPreviewTimeout);
 
             settings.SetBool("SmoothJoints_DeleteInput", DeleteInput);
+            settings.SetBool("SmoothJoints_DuplicateAttributes", DuplicateAttributes);
 
             if (WindowLocation.HasValue)
             {

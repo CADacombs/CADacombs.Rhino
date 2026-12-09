@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text;
 using Rhino;
 using Rhino.Geometry;
@@ -11,168 +10,493 @@ namespace CADacombs.Core.Curves
     {
         public enum PreserveEndType { None = 0, Tangency = 1, Curvature = 2 }
 
+        // Threshold from spb_Crv_convertToPiecewiseBeziers.py (2^-50 ~ 8.88e-16)
+        private static readonly double DomainMatchEps = Math.Pow(2.0, -50);
+
         /// <summary>
-        /// Master method: Splits at fully multiple knots, normalizes parametric domains, 
-        /// joins, and tests multiple brute-force knot removal strategies.
+        /// Master method: Evaluates direct knot-removal strategies and domain-matched
+        /// piecewise-Bezier parameterizations (D(M) = D(R) * (L(M) / L(R))), returning
+        /// the valid candidate with the fewest knots and lowest deviation.
         /// </summary>
         public static (NurbsCurve OptimizedCurve, double MaxDeviation, string Log) OptimizeKnots(
-            NurbsCurve curveIn, 
-            double devTol, 
+            NurbsCurve curveIn,
+            double devTol,
             PreserveEndType preserveEnd = PreserveEndType.Tangency,
             bool debug = false)
         {
             if (curveIn == null) return (null, 0.0, "Invalid input");
 
-            StringBuilder log = new StringBuilder();
-            if (debug) log.AppendLine($"--- Starting ccRemoveCrvKnots Optimization (Target Dev: {devTol:E3}) ---");
+            double docTol = RhinoDoc.ActiveDoc != null && RhinoDoc.ActiveDoc.ModelAbsoluteTolerance > 0.0
+                ? RhinoDoc.ActiveDoc.ModelAbsoluteTolerance
+                : 1e-3;
+            double sampleTol = Math.Max(1e-7,
+                Math.Min(0.1 * docTol, (devTol > 0.0 && devTol < double.MaxValue) ? 0.1 * devTol : 0.1 * docTol));
 
-            // STEP 1: Find fully multiple knots to split the curve (from ccNurbsCrv_removeMultipleKnots.py)
-            List<double> splitParams = new List<double>();
+            StringBuilder log = new StringBuilder();
+            if (debug) log.AppendLine($"--- Starting KnotRemovalUtils.OptimizeKnots (Target Dev: {devTol:E3}) ---");
+
+            var candidates = new List<(NurbsCurve Curve, double Dev, int KnotCount, string Tag)>();
+
+            void AddCandidateIfValid(NurbsCurve cand, string tag)
+            {
+                if (cand == null || ReferenceEquals(cand, curveIn))
+                    return;
+
+                if (!cand.IsValid || cand.Knots.Count >= curveIn.Knots.Count)
+                {
+                    cand.Dispose();
+                    return;
+                }
+
+                double dev = GetMaxDeviation(curveIn, cand, sampleTol);
+                if (dev <= devTol)
+                {
+                    candidates.Add((cand, dev, cand.Knots.Count, tag));
+                }
+                else
+                {
+                    cand.Dispose();
+                }
+            }
+
+            // 1. Direct strategies on input knot vector (when no interior full-multiplicity splits are required,
+            //    or as baseline comparison against domain-normalized assemblies)
             int degree = curveIn.Degree;
-            
+            List<double> splitParams = new List<double>();
             for (int i = degree; i < curveIn.Knots.Count - degree; i++)
             {
                 int m = curveIn.Knots.KnotMultiplicity(i);
                 if (m >= degree && !splitParams.Contains(curveIn.Knots[i]))
-                {
                     splitParams.Add(curveIn.Knots[i]);
-                }
                 i += (m - 1);
             }
 
-            // If no splits needed, just run the strategies on the whole curve
             if (splitParams.Count == 0)
             {
-                if (debug) log.AppendLine("No fully multiple interior knots found. Running strategies on whole curve.");
-                return RunRemovalStrategies(curveIn, devTol, preserveEnd, debug, log);
+                if (debug) log.AppendLine("Running direct removal strategies on input curve.");
+                var directRes = RunRemovalStrategies(curveIn, curveIn, devTol, sampleTol, preserveEnd, debug, log);
+                AddCandidateIfValid(directRes.OptimizedCurve, $"Direct:{directRes.Strategy}");
+            }
+            else
+            {
+                // Incremental split -> normalize domain -> rejoin -> remove knots
+                NurbsCurve incCrv = TryRunIncrementalSplitNormalize(curveIn, splitParams, devTol, docTol, sampleTol, preserveEnd, debug, log);
+                AddCandidateIfValid(incCrv, "IncrementalDomainMatched");
             }
 
-            // STEP 2: Split, Normalize, and incrementally Re-Join
-            Curve[] segments = curveIn.Split(splitParams);
-            if (segments == null || segments.Length == 0) 
-                return (curveIn, 0.0, "Split failed.");
+            // 2. Global Piecewise-Bezier C1 Domain-Matched Pass (spb_Crv_convertToPiecewiseBeziers.py)
+            //    Run whenever input has multiple spans (up to 32) and either had full-multiplicity knots
+            //    or direct removal did not already collapse to an exact (~0-dev) single-span Bezier.
+            bool alreadyExactSingleSpan = candidates.Count > 0 &&
+                                          candidates[0].Curve.SpanCount == 1 &&
+                                          candidates[0].Dev <= Math.Max(1e-9, 0.01 * sampleTol);
 
-            NurbsCurve currentWip = segments[0].ToNurbsCurve();
-
-            for (int i = 1; i < segments.Length; i++)
+            if (!alreadyExactSingleSpan && !curveIn.IsPeriodic && curveIn.SpanCount > 1 && curveIn.SpanCount <= 32)
             {
-                NurbsCurve nextSeg = segments[i].ToNurbsCurve();
-
-                // D(A) = D(R) * (L(A) / L(R))
-                NormalizeDomain(currentWip, nextSeg, debug, log);
-
-                Curve[] joined = Curve.JoinCurves(new[] { currentWip, nextSeg }, RhinoDoc.ActiveDoc.ModelAbsoluteTolerance);
-                if (joined == null || joined.Length != 1)
+                NurbsCurve pwMatched = TryCreateDomainMatchedPiecewiseNurbs(curveIn, out bool anyDomainAdjusted, debug, log);
+                if (pwMatched != null)
                 {
-                    if (debug) log.AppendLine($"Failed to join segment {i}. Aborting optimization.");
-                    return (curveIn, 0.0, log.ToString());
+                    try
+                    {
+                        if (anyDomainAdjusted || splitParams.Count > 0)
+                        {
+                            if (debug) log.AppendLine("Running removal strategies on piecewise domain-matched NURBS.");
+                            var pwRes = RunRemovalStrategies(pwMatched, curveIn, devTol, sampleTol, preserveEnd, debug, log);
+                            if (pwRes.OptimizedCurve != null && !ReferenceEquals(pwRes.OptimizedCurve, pwMatched))
+                                AddCandidateIfValid(pwRes.OptimizedCurve, $"PiecewiseDomainMatched:{pwRes.Strategy}");
+                        }
+                    }
+                    finally
+                    {
+                        pwMatched.Dispose();
+                    }
+                }
+            }
+
+            if (candidates.Count == 0)
+                return (curveIn, 0.0, log.ToString());
+
+            candidates.Sort((a, b) =>
+            {
+                int knotCmp = a.KnotCount.CompareTo(b.KnotCount);
+                if (knotCmp != 0) return knotCmp;
+                return a.Dev.CompareTo(b.Dev);
+            });
+
+            var winner = candidates[0];
+            for (int i = 1; i < candidates.Count; i++)
+            {
+                if (candidates[i].Curve != null &&
+                    !ReferenceEquals(candidates[i].Curve, winner.Curve) &&
+                    !ReferenceEquals(candidates[i].Curve, curveIn))
+                {
+                    candidates[i].Curve.Dispose();
+                }
+            }
+
+            if (debug) log.AppendLine($"Overall Winner: {winner.Tag} (KnotCt: {winner.KnotCount}, Dev: {winner.Dev:E3})");
+            return (winner.Curve, winner.Dev, log.ToString());
+        }
+
+        private static NurbsCurve TryRunIncrementalSplitNormalize(
+            NurbsCurve curveIn,
+            List<double> splitParams,
+            double devTol,
+            double docTol,
+            double sampleTol,
+            PreserveEndType preserveEnd,
+            bool debug,
+            StringBuilder log)
+        {
+            Curve[] segments = curveIn.Split(splitParams);
+            if (segments == null || segments.Length == 0)
+                return null;
+
+            NurbsCurve currentWip = null;
+            try
+            {
+                currentWip = segments[0]?.ToNurbsCurve();
+                if (currentWip == null)
+                    return null;
+
+                for (int i = 1; i < segments.Length; i++)
+                {
+                    using (NurbsCurve nextSeg = segments[i]?.ToNurbsCurve())
+                    {
+                        if (nextSeg == null)
+                        {
+                            currentWip.Dispose();
+                            currentWip = null;
+                            return null;
+                        }
+
+                        NormalizeDomain(currentWip, nextSeg, debug, log);
+
+                        Curve[] joined = Curve.JoinCurves(new Curve[] { currentWip, nextSeg }, Math.Max(docTol, 1e-6), true);
+                        if (joined == null || joined.Length != 1 || joined[0] == null)
+                        {
+                            if (joined != null)
+                            {
+                                foreach (var jc in joined) jc?.Dispose();
+                            }
+                            if (debug) log.AppendLine($"Failed to join segment {i}. Aborting incremental pass.");
+                            currentWip.Dispose();
+                            currentWip = null;
+                            return null;
+                        }
+
+                        NurbsCurve joinedNc = joined[0].ToNurbsCurve();
+                        foreach (var jc in joined) jc?.Dispose();
+
+                        if (joinedNc == null)
+                        {
+                            currentWip.Dispose();
+                            currentWip = null;
+                            return null;
+                        }
+
+                        currentWip.Dispose();
+                        currentWip = null;
+
+                        var optimizedSub = RunRemovalStrategies(joinedNc, joinedNc, devTol, sampleTol, preserveEnd, debug, log);
+                        if (!ReferenceEquals(optimizedSub.OptimizedCurve, joinedNc))
+                            joinedNc.Dispose();
+
+                        currentWip = optimizedSub.OptimizedCurve;
+                    }
                 }
 
-                NurbsCurve joinedNc = joined[0].ToNurbsCurve();
-                
-                // Run all removal strategies on this new sub-assembly
-                var optimizedSub = RunRemovalStrategies(joinedNc, devTol, preserveEnd, debug, log);
-                currentWip = optimizedSub.OptimizedCurve;
+                NurbsCurve result = currentWip;
+                currentWip = null;
+                return result;
             }
-
-            // Final check against original curve
-            double finalDev = GetMaxDeviation(curveIn, currentWip);
-            return (currentWip, finalDev, log.ToString());
+            finally
+            {
+                currentWip?.Dispose();
+                for (int i = 0; i < segments.Length; i++)
+                    segments[i]?.Dispose();
+            }
         }
 
         /// <summary>
-        /// Modifies the domain of ncA to perfectly match the parametric speed of ncR at the joint.
-        /// Formula: D(A) = D(R) * (L(A) / L(R))
+        /// Decomposes a multi-span NurbsCurve into exact Bezier spans via BezierCurve.CreateBeziers,
+        /// matches consecutive span domains via D(M) = D(R) * (L(M) / L(R)) (including rational end-weight
+        /// ratios when rational), and assembles an exact clamped piecewise-Bezier NurbsCurve in memory.
+        /// </summary>
+        private static NurbsCurve TryCreateDomainMatchedPiecewiseNurbs(
+            NurbsCurve curveIn,
+            out bool anyDomainAdjusted,
+            bool debug,
+            StringBuilder log)
+        {
+            anyDomainAdjusted = false;
+            if (curveIn == null || curveIn.IsPeriodic || curveIn.SpanCount <= 1)
+                return null;
+
+            BezierCurve[] beziers = BezierCurve.CreateBeziers(curveIn);
+            if (beziers == null || beziers.Length <= 1)
+                return null;
+
+            int spanCount = beziers.Length;
+            int deg = curveIn.Degree;
+            var bezNurbs = new NurbsCurve[spanCount];
+
+            try
+            {
+                for (int i = 0; i < spanCount; i++)
+                {
+                    if (beziers[i] == null) return null;
+                    bezNurbs[i] = beziers[i].ToNurbsCurve();
+                    if (bezNurbs[i] == null || bezNurbs[i].Degree != deg || bezNurbs[i].Points.Count != deg + 1)
+                        return null;
+                }
+
+                double[] origSpans = curveIn.SpanVector();
+                var spanLengths = new double[spanCount];
+                spanLengths[0] = (origSpans != null && origSpans.Length == spanCount + 1 && origSpans[1] > origSpans[0])
+                    ? (origSpans[1] - origSpans[0])
+                    : 1.0;
+
+                for (int i = 1; i < spanCount; i++)
+                {
+                    NurbsCurve ncR = bezNurbs[i - 1];
+                    NurbsCurve ncM = bezNurbs[i];
+
+                    double origLenM = (origSpans != null && origSpans.Length == spanCount + 1 && origSpans[i + 1] > origSpans[i])
+                        ? (origSpans[i + 1] - origSpans[i])
+                        : spanLengths[i - 1];
+
+                    double idealLenM = ComputeMatchedDomainLength(ncR, spanLengths[i - 1], ncM, origLenM);
+                    if (Math.Abs(idealLenM - origLenM) > DomainMatchEps * Math.Max(1.0, origLenM))
+                        anyDomainAdjusted = true;
+
+                    spanLengths[i] = idealLenM;
+                }
+
+                bool isRat = curveIn.IsRational;
+                int totalPts = spanCount * deg + 1;
+                var outNc = new NurbsCurve(3, isRat, deg + 1, totalPts);
+
+                // Populate control points & weights
+                for (int j = 0; j <= deg; j++)
+                {
+                    ControlPoint cp = bezNurbs[0].Points[j];
+                    if (isRat) outNc.Points.SetPoint(j, cp.Location, cp.Weight);
+                    else outNc.Points.SetPoint(j, cp.Location);
+                }
+
+                for (int s = 1; s < spanCount; s++)
+                {
+                    int basePt = s * deg;
+                    for (int j = 1; j <= deg; j++)
+                    {
+                        ControlPoint cp = bezNurbs[s].Points[j];
+                        if (isRat) outNc.Points.SetPoint(basePt + j, cp.Location, cp.Weight);
+                        else outNc.Points.SetPoint(basePt + j, cp.Location);
+                    }
+                }
+
+                // Populate clamped full-multiplicity knot vector: (spanCount + 1) * deg knots
+                double uCum = 0.0;
+                int knotCursor = 0;
+                for (int r = 0; r < deg; r++)
+                    outNc.Knots[knotCursor++] = 0.0;
+
+                for (int s = 0; s < spanCount; s++)
+                {
+                    uCum += spanLengths[s];
+                    for (int r = 0; r < deg; r++)
+                        outNc.Knots[knotCursor++] = uCum;
+                }
+
+                if (!outNc.IsValid)
+                {
+                    outNc.Dispose();
+                    return null;
+                }
+
+                if (debug && anyDomainAdjusted)
+                    log.AppendLine($"Constructed {spanCount}-span C1-domain-matched piecewise Bezier.");
+
+                return outNc;
+            }
+            finally
+            {
+                for (int i = 0; i < spanCount; i++)
+                    bezNurbs[i]?.Dispose();
+            }
+        }
+
+        private static double ComputeMatchedDomainLength(NurbsCurve ncR, double dR, NurbsCurve ncA, double fallbackDA)
+        {
+            int idxR = ncR.Points.Count - 1;
+            if (idxR < 1 || ncA.Points.Count < 2 || dR <= 1e-12)
+                return fallbackDA > 1e-12 ? fallbackDA : 1.0;
+
+            Point3d pR1 = ncR.Points[idxR].Location;
+            Point3d pR0 = ncR.Points[idxR - 1].Location;
+            Point3d pA0 = ncA.Points[0].Location;
+            Point3d pA1 = ncA.Points[1].Location;
+
+            double lR = pR1.DistanceTo(pR0);
+            double lA = pA1.DistanceTo(pA0);
+            if (lR <= 1e-12 || lA <= 1e-12)
+                return fallbackDA > 1e-12 ? fallbackDA : dR;
+
+            double wRatio = 1.0;
+            if (ncR.IsRational || ncA.IsRational)
+            {
+                double wEndR = ncR.Points[idxR].Weight;
+                double wPrevR = ncR.Points[idxR - 1].Weight;
+                double wStartA = ncA.Points[0].Weight;
+                double wNextA = ncA.Points[1].Weight;
+                if (wEndR > 1e-12 && wPrevR > 1e-12 && wStartA > 1e-12 && wNextA > 1e-12)
+                    wRatio = (wNextA / wStartA) / (wPrevR / wEndR);
+            }
+
+            double ideal = dR * (lA / lR) * wRatio;
+            if (ideal <= 1e-12 || double.IsNaN(ideal) || double.IsInfinity(ideal))
+                return fallbackDA > 1e-12 ? fallbackDA : dR;
+
+            return ideal;
+        }
+
+        /// <summary>
+        /// Modifies the domain of ncA to match the parametric speed of ncR at the joint:
+        /// D(A) = D(R) * (L(A) / L(R)) (with rational end-weight scaling when rational).
         /// </summary>
         private static void NormalizeDomain(NurbsCurve ncR, NurbsCurve ncA, bool debug, StringBuilder log)
         {
             double dR = ncR.SpanDomain(ncR.SpanCount - 1).Length;
             double dA = ncA.SpanDomain(0).Length;
+            if (dR <= 1e-12 || dA <= 1e-12) return;
 
-            int idxR = ncR.Points.Count - 1;
-            double lR = ncR.Points[idxR].Location.DistanceTo(ncR.Points[idxR - 1].Location);
-            double lA = ncA.Points[0].Location.DistanceTo(ncA.Points[1].Location);
+            double idealDA = ComputeMatchedDomainLength(ncR, dR, ncA, dA);
+            double m = idealDA / dA;
 
-            if (dR <= 1e-12 || dA <= 1e-12 || lR <= 1e-12 || lA <= 1e-12) return;
-
-            // Core Math: D(A)_Ideal = D(R) * (L(A) / L(R))
-            double m = (dR / dA) * (lA / lR);
-
-            if (Math.Abs(m - 1.0) > 1e-6)
+            if (Math.Abs(m - 1.0) > DomainMatchEps)
             {
-                if (debug) log.AppendLine($"Normalizing domain of next segment. Multiplier: {m:F6}");
+                if (debug) log.AppendLine($"Normalizing domain of next segment. Multiplier: {m:G15}");
                 double newLength = ncA.Domain.Length * m;
                 ncA.Domain = new Interval(ncA.Domain.T0, ncA.Domain.T0 + newLength);
             }
-            else
+            else if (debug)
             {
-                if (debug) log.AppendLine("Domains already matched within tolerance.");
+                log.AppendLine("Domains already matched within machine tolerance.");
             }
         }
 
         /// <summary>
-        /// Tests all 6 Python removal strategies and returns the one with the fewest knots.
+        /// Tests all 6 removal strategies against refForDev and returns the one with the fewest knots
+        /// (disposing all non-winning temporary NurbsCurves).
         /// </summary>
         private static (NurbsCurve OptimizedCurve, double MaxDeviation, string Strategy) RunRemovalStrategies(
-            NurbsCurve ncIn, double devTol, PreserveEndType preserveEnd, bool debug, StringBuilder log)
+            NurbsCurve ncIn,
+            Curve refForDev,
+            double devTol,
+            double sampleTol,
+            PreserveEndType preserveEnd,
+            bool debug,
+            StringBuilder log)
         {
-            List<(NurbsCurve Curve, double Dev, int KnotCount, string Strategy)> results = new List<(NurbsCurve, double, int, string)>();
+            var results = new List<(NurbsCurve Curve, double Dev, int KnotCount, string Strategy)>();
 
-            // Strategy 1: Remove All (from ccNurbsCrv_removeKnots.py)
+            // Strategy 1: Remove All interior knots at once
             var allRemoved = ncIn.DuplicateCurve() as NurbsCurve;
-            if (allRemoved.Knots.RemoveKnots(allRemoved.Degree, allRemoved.Knots.Count - allRemoved.Degree))
+            if (allRemoved != null)
             {
-                ApplyEndConditions(allRemoved, ncIn, preserveEnd);
-                double dev = GetMaxDeviation(ncIn, allRemoved);
-                LogStrategy("RemoveAll", dev, allRemoved, debug, log);
-                if (dev <= devTol) results.Add((allRemoved, dev, allRemoved.Knots.Count, "RemoveAll"));
+                bool kept = false;
+                if (allRemoved.Knots.Count > 2 * allRemoved.Degree &&
+                    allRemoved.Knots.RemoveKnots(allRemoved.Degree, allRemoved.Knots.Count - allRemoved.Degree) &&
+                    allRemoved.IsValid)
+                {
+                    ApplyEndConditions(allRemoved, ncIn, preserveEnd);
+                    double dev = GetMaxDeviation(refForDev, allRemoved, sampleTol);
+                    LogStrategy("RemoveAll", dev, allRemoved, debug, log);
+                    if (dev <= devTol)
+                    {
+                        results.Add((allRemoved, dev, allRemoved.Knots.Count, "RemoveAll"));
+                        kept = true;
+                    }
+                }
+                if (!kept) allRemoved.Dispose();
             }
 
             // Strategy 2 & 3: Plural Forward / Plural Reverse
-            RunIterativeStrategy(ncIn, devTol, preserveEnd, true, true, "PluralForward", results, debug, log);
-            RunIterativeStrategy(ncIn, devTol, preserveEnd, false, true, "PluralReverse", results, debug, log);
+            RunIterativeStrategy(ncIn, refForDev, devTol, sampleTol, preserveEnd, true, true, "PluralForward", results, debug, log);
+            RunIterativeStrategy(ncIn, refForDev, devTol, sampleTol, preserveEnd, false, true, "PluralReverse", results, debug, log);
 
             // Strategy 4 & 5: Singular Forward / Singular Reverse
-            RunIterativeStrategy(ncIn, devTol, preserveEnd, true, false, "SingularForward", results, debug, log);
-            RunIterativeStrategy(ncIn, devTol, preserveEnd, false, false, "SingularReverse", results, debug, log);
+            RunIterativeStrategy(ncIn, refForDev, devTol, sampleTol, preserveEnd, true, false, "SingularForward", results, debug, log);
+            RunIterativeStrategy(ncIn, refForDev, devTol, sampleTol, preserveEnd, false, false, "SingularReverse", results, debug, log);
 
-            // Strategy 6: Bracketed Multiplicity (from ccNurbsCrv_removeMultipleKnots.py)
+            // Strategy 6: Bracketed Multiplicity
             for (int minM = 1; minM < ncIn.Degree; minM++)
             {
                 for (int maxM = ncIn.Degree + 1; maxM > minM; maxM--)
                 {
                     var multiCurve = ncIn.DuplicateCurve() as NurbsCurve;
+                    if (multiCurve == null) continue;
+
+                    bool kept = false;
                     int removed = multiCurve.Knots.RemoveMultipleKnots(minM, maxM, RhinoMath.UnsetValue);
-                    
-                    if (removed > 0)
+                    if (removed > 0 && multiCurve.IsValid)
                     {
                         ApplyEndConditions(multiCurve, ncIn, preserveEnd);
-                        double dev = GetMaxDeviation(ncIn, multiCurve);
+                        double dev = GetMaxDeviation(refForDev, multiCurve, sampleTol);
                         string sName = $"RemoveMulti[{minM},{maxM}]";
                         LogStrategy(sName, dev, multiCurve, debug, log);
-                        if (dev <= devTol) results.Add((multiCurve, dev, multiCurve.Knots.Count, sName));
+                        if (dev <= devTol)
+                        {
+                            results.Add((multiCurve, dev, multiCurve.Knots.Count, sName));
+                            kept = true;
+                        }
                     }
+                    if (!kept) multiCurve.Dispose();
                 }
             }
 
-            if (results.Count == 0) return (ncIn, 0.0, "None");
+            if (results.Count == 0)
+                return (ncIn, 0.0, "None");
 
-            // Pick the winner
-            results.Sort((a, b) => {
+            results.Sort((a, b) =>
+            {
                 int knotCmp = a.KnotCount.CompareTo(b.KnotCount);
                 if (knotCmp != 0) return knotCmp;
                 return a.Dev.CompareTo(b.Dev);
             });
 
             var winner = results[0];
+            for (int i = 1; i < results.Count; i++)
+            {
+                if (results[i].Curve != null &&
+                    !ReferenceEquals(results[i].Curve, winner.Curve) &&
+                    !ReferenceEquals(results[i].Curve, ncIn))
+                {
+                    results[i].Curve.Dispose();
+                }
+            }
+
             if (debug) log.AppendLine($"Winning Strategy: {winner.Strategy} (Dev: {winner.Dev:E3})");
-            
             return (winner.Curve, winner.Dev, winner.Strategy);
         }
 
-        private static void RunIterativeStrategy(NurbsCurve ncRef, double devTol, PreserveEndType preserveEnd, bool forward, bool plural, string name, List<(NurbsCurve, double, int, string)> results, bool debug, StringBuilder log)
+        private static void RunIterativeStrategy(
+            NurbsCurve ncIn,
+            Curve refForDev,
+            double devTol,
+            double sampleTol,
+            PreserveEndType preserveEnd,
+            bool forward,
+            bool plural,
+            string name,
+            List<(NurbsCurve Curve, double Dev, int KnotCount, string Strategy)> results,
+            bool debug,
+            StringBuilder log)
         {
-            var ncOut = ncRef.DuplicateCurve() as NurbsCurve;
+            var ncOut = ncIn.DuplicateCurve() as NurbsCurve;
+            if (ncOut == null) return;
+
             int degree = ncOut.Degree;
             int iK = forward ? degree : ncOut.Knots.Count - degree - 1;
 
@@ -182,22 +506,24 @@ namespace CADacombs.Core.Curves
                 int targetToRemove = plural ? m : 1;
                 bool success = false;
 
-                // Fallback loop (e.g. Try removing 3, then 2, then 1)
                 for (int r = targetToRemove; r >= 1; r--)
                 {
-                    var saved = ncOut.DuplicateCurve() as NurbsCurve;
+                    var trial = ncOut.DuplicateCurve() as NurbsCurve;
+                    if (trial == null) break;
+
                     int startIdx = forward ? iK : (iK - r + 1);
-                    
-                    if (ncOut.Knots.RemoveKnots(startIdx, startIdx + r))
+                    if (trial.Knots.RemoveKnots(startIdx, startIdx + r) && trial.IsValid)
                     {
-                        ApplyEndConditions(ncOut, ncRef, preserveEnd);
-                        if (GetMaxDeviation(ncRef, ncOut) <= devTol)
+                        ApplyEndConditions(trial, ncIn, preserveEnd);
+                        if (GetMaxDeviation(refForDev, trial, sampleTol) <= devTol)
                         {
+                            ncOut.Dispose();
+                            ncOut = trial;
                             success = true;
                             break;
                         }
                     }
-                    ncOut = saved;
+                    trial.Dispose();
                 }
 
                 if (success)
@@ -212,34 +538,49 @@ namespace CADacombs.Core.Curves
                 }
             }
 
-            double finalDev = GetMaxDeviation(ncRef, ncOut);
-            LogStrategy(name, finalDev, ncOut, debug, log);
-            
-            if (finalDev <= devTol && ncOut.Knots.Count < ncRef.Knots.Count)
+            if (ncOut.Knots.Count < ncIn.Knots.Count && ncOut.IsValid)
             {
-                results.Add((ncOut, finalDev, ncOut.Knots.Count, name));
+                double finalDev = GetMaxDeviation(refForDev, ncOut, sampleTol);
+                LogStrategy(name, finalDev, ncOut, debug, log);
+                if (finalDev <= devTol)
+                {
+                    results.Add((ncOut, finalDev, ncOut.Knots.Count, name));
+                    return;
+                }
             }
+
+            ncOut.Dispose();
         }
 
         private static void ApplyEndConditions(NurbsCurve ncMod, NurbsCurve ncRef, PreserveEndType type)
         {
-            if (type == PreserveEndType.None) return;
+            if (type == PreserveEndType.None || ncMod.IsPeriodic) return;
 
-            var cond = type == PreserveEndType.Tangency 
-                ? NurbsCurve.NurbsCurveEndConditionType.Tangency 
-                : NurbsCurve.NurbsCurveEndConditionType.Curvature;
-
-            ncMod.SetEndCondition(false, cond, ncMod.PointAtStart, ncRef.TangentAtStart, ncRef.CurvatureAt(ncRef.Domain.T0));
-            ncMod.SetEndCondition(true, cond, ncMod.PointAtEnd, ncRef.TangentAtEnd, ncRef.CurvatureAt(ncRef.Domain.T1));
+            if (type == PreserveEndType.Curvature && ncMod.Points.Count >= 6)
+            {
+                ncMod.SetEndCondition(
+                    false, NurbsCurve.NurbsCurveEndConditionType.Curvature,
+                    ncRef.PointAtStart, ncRef.TangentAtStart, ncRef.CurvatureAt(ncRef.Domain.T0));
+                ncMod.SetEndCondition(
+                    true, NurbsCurve.NurbsCurveEndConditionType.Curvature,
+                    ncRef.PointAtEnd, ncRef.TangentAtEnd, ncRef.CurvatureAt(ncRef.Domain.T1));
+            }
+            else if (ncMod.Points.Count >= 4)
+            {
+                ncMod.SetEndCondition(
+                    false, NurbsCurve.NurbsCurveEndConditionType.Tangency,
+                    ncRef.PointAtStart, ncRef.TangentAtStart, Vector3d.Zero);
+                ncMod.SetEndCondition(
+                    true, NurbsCurve.NurbsCurveEndConditionType.Tangency,
+                    ncRef.PointAtEnd, ncRef.TangentAtEnd, Vector3d.Zero);
+            }
         }
 
-        private static double GetMaxDeviation(Curve crvA, Curve crvB)
+        private static double GetMaxDeviation(Curve crvA, Curve crvB, double sampleTol)
         {
-            if (Curve.GetDistancesBetweenCurves(crvA, crvB, 0.1 * RhinoDoc.ActiveDoc.ModelAbsoluteTolerance, 
-                out double maxDev, out _, out _, out _, out _, out _))
-            {
+            if (crvA == null || crvB == null) return double.MaxValue;
+            if (Curve.GetDistancesBetweenCurves(crvA, crvB, sampleTol, out double maxDev, out _, out _, out _, out _, out _))
                 return maxDev;
-            }
             return double.MaxValue;
         }
 
@@ -249,7 +590,7 @@ namespace CADacombs.Core.Curves
             List<int> mults = new List<int>();
             for (int i = 0; i < crv.Knots.Count; i += crv.Knots.KnotMultiplicity(i))
                 mults.Add(crv.Knots.KnotMultiplicity(i));
-                
+
             log.AppendLine($"{name}  Dev: {dev:E3}  KnotCt: {crv.Knots.Count}  Multies: ({string.Join(",", mults)})");
         }
     }
