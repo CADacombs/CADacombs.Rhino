@@ -22,10 +22,13 @@ namespace CADacombs.Commands.Modeling.Curves
 
         protected override Result RunCommand(RhinoDoc doc, RunMode mode)
         {
+            ConvertToArcOptions.SyncForDocument(doc);
+
             using (var go = new GetObject())
             {
                 go.SetCommandPrompt("Select curves to convert to Arc");
                 go.GeometryFilter = ObjectType.Curve;
+                go.GroupSelect = true;
 
                 // Custom filter to skip existing ArcCurves
                 go.SetCustomGeometryFilter((rhObj, geom, compIdx) =>
@@ -50,11 +53,11 @@ namespace CADacombs.Commands.Modeling.Curves
                     go.ClearCommandOptions();
 
                     var optTolByRatio = new OptionToggle(ConvertToArcOptions.TolByRatio, "No", "Yes");
-                    var optTolRatio = new OptionDouble(ConvertToArcOptions.TolRatio, true, 1.0);
-                    var optDevTol = new OptionDouble(ConvertToArcOptions.DevTol, true, 0.0);
-                    var optTanTol = new OptionDouble(ConvertToArcOptions.TanTol, true, 0.0);
-                    var optMinLen = new OptionDouble(ConvertToArcOptions.MinNewCrvLen, true, 0.0);
-                    var optMinArcBulge = new OptionDouble(ConvertToArcOptions.MinArcBulge, true, 0.0);
+                    var optTolRatio = new OptionDouble(ConvertToArcOptions.TolRatio);
+                    var optDevTol = new OptionDouble(ConvertToArcOptions.DevTol);
+                    var optTanTol = new OptionDouble(ConvertToArcOptions.TanTol);
+                    var optMinLen = new OptionDouble(ConvertToArcOptions.MinNewCrvLen);
+                    var optMinArcBulge = new OptionDouble(ConvertToArcOptions.MinArcBulge);
                     var optPolycurveMode = new OptionToggle(ConvertToArcOptions.PolycurveModeSegments, "Whole", "Segments");
                     var optDeleteInput = new OptionToggle(ConvertToArcOptions.DeleteInput, "No", "Yes");
                     var optEcho = new OptionToggle(ConvertToArcOptions.Echo, "No", "Yes");
@@ -98,17 +101,19 @@ namespace CADacombs.Commands.Modeling.Curves
                         double num = go.Number();
                         if (ConvertToArcOptions.TolByRatio)
                         {
-                            if (num >= 1.0)
+                            if (num < 0.0)
+                                ConvertToArcOptions.ResetTolRatioToDefault();
+                            else if (num >= 1.0)
                                 ConvertToArcOptions.TolRatio = num;
                             else
-                                RhinoApp.WriteLine("Ratio tolerance must be >= 1.0.");
+                                RhinoApp.WriteLine("Ratio tolerance must be >= 1.0 (or negative to reset to default).");
                         }
                         else
                         {
-                            if (num >= 0.0)
-                                ConvertToArcOptions.DevTol = num;
+                            if (num < 0.0)
+                                ConvertToArcOptions.ResetDevTolToDefault(doc);
                             else
-                                RhinoApp.WriteLine("Deviation tolerance must be >= 0.");
+                                ConvertToArcOptions.DevTol = num;
                         }
                         continue;
                     }
@@ -117,16 +122,49 @@ namespace CADacombs.Commands.Modeling.Curves
                     {
                         var e = go.Option();
                         if (e.Index == idxTolByRatio) ConvertToArcOptions.TolByRatio = optTolByRatio.CurrentValue;
-                        else if (e.Index == idxTolRatio) ConvertToArcOptions.TolRatio = optTolRatio.CurrentValue;
-                        else if (e.Index == idxDevTol) ConvertToArcOptions.DevTol = optDevTol.CurrentValue;
+                        else if (e.Index == idxTolRatio)
+                        {
+                            double val = optTolRatio.CurrentValue;
+                            if (val < 0.0)
+                                ConvertToArcOptions.ResetTolRatioToDefault();
+                            else if (val >= 1.0)
+                                ConvertToArcOptions.TolRatio = val;
+                            else
+                                RhinoApp.WriteLine("Ratio tolerance must be >= 1.0 (or negative to reset to default).");
+                        }
+                        else if (e.Index == idxDevTol)
+                        {
+                            if (optDevTol.CurrentValue < 0.0)
+                                ConvertToArcOptions.ResetDevTolToDefault(doc);
+                            else
+                                ConvertToArcOptions.DevTol = optDevTol.CurrentValue;
+                        }
                         else if (e.Index == idxDevTolPresets)
                         {
                             if (CurveConvertUtils.RunDevTolPresetsMenu(doc, out double presetTol))
                                 ConvertToArcOptions.DevTol = presetTol;
                         }
-                        else if (e.Index == idxTanTol) ConvertToArcOptions.TanTol = optTanTol.CurrentValue;
-                        else if (e.Index == idxMinLen) ConvertToArcOptions.MinNewCrvLen = optMinLen.CurrentValue;
-                        else if (e.Index == idxMinArcBulge) ConvertToArcOptions.MinArcBulge = optMinArcBulge.CurrentValue;
+                        else if (e.Index == idxTanTol)
+                        {
+                            if (optTanTol.CurrentValue < 0.0)
+                                ConvertToArcOptions.ResetTanTolToDefault(doc);
+                            else
+                                ConvertToArcOptions.TanTol = optTanTol.CurrentValue;
+                        }
+                        else if (e.Index == idxMinLen)
+                        {
+                            if (optMinLen.CurrentValue < 0.0)
+                                ConvertToArcOptions.ResetMinNewCrvLenToDefault(doc);
+                            else
+                                ConvertToArcOptions.MinNewCrvLen = optMinLen.CurrentValue;
+                        }
+                        else if (e.Index == idxMinArcBulge)
+                        {
+                            if (optMinArcBulge.CurrentValue < 0.0)
+                                ConvertToArcOptions.ResetMinArcBulgeToDefault(doc);
+                            else
+                                ConvertToArcOptions.MinArcBulge = optMinArcBulge.CurrentValue;
+                        }
                         else if (e.Index == idxPolycurveMode) ConvertToArcOptions.PolycurveModeSegments = optPolycurveMode.CurrentValue;
                         else if (e.Index == idxDeleteInput) ConvertToArcOptions.DeleteInput = optDeleteInput.CurrentValue;
                         else if (e.Index == idxEcho) ConvertToArcOptions.Echo = optEcho.CurrentValue;

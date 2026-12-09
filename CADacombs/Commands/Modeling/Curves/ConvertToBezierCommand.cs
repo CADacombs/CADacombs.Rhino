@@ -23,6 +23,8 @@ namespace CADacombs.Commands.Modeling.Curves
         private KnotRemovalUtils.PreserveEndType _preserveEnds = KnotRemovalUtils.PreserveEndType.Tangency;
         private bool _limitDev = true;
         private double _devTol = -1.0;
+        private UnitSystem _lastUnitSystem = UnitSystem.Unset;
+        private double _lastMetersPerUnit = 0.0;
         private string _targetDegreesString = "235";
         private bool _convertToNonrational = true;
         private bool _polycurveModeSegments = true;
@@ -39,7 +41,15 @@ namespace CADacombs.Commands.Modeling.Curves
 
         protected override Result RunCommand(RhinoDoc doc, RunMode mode)
         {
-            if (_devTol < 0) _devTol = 0.1 * doc.ModelAbsoluteTolerance;
+            if (_devTol < 0.0)
+            {
+                _devTol = CurveConvertUtils.GetDefaultDevTol(doc);
+                CurveConvertUtils.CaptureDocumentUnits(doc, out _lastUnitSystem, out _lastMetersPerUnit);
+            }
+            else
+            {
+                CurveConvertUtils.RescaleStickyDistance(doc, ref _lastUnitSystem, ref _lastMetersPerUnit, ref _devTol);
+            }
 
             ObjRef[] objRefs;
             using (var go = new GetObject())
@@ -55,7 +65,7 @@ namespace CADacombs.Commands.Modeling.Curves
 
                 string[] preserveEndNames = new[] { "Position", "Tangency", "Curvature" };
                 OptionToggle optLimitDev = new OptionToggle(_limitDev, "No", "Yes");
-                OptionDouble optDevTol = new OptionDouble(_devTol, true, 0.0);
+                OptionDouble optDevTol = new OptionDouble(_devTol);
                 OptionToggle optNonrational = new OptionToggle(_convertToNonrational, "No", "Yes");
                 OptionToggle optPolycurveMode = new OptionToggle(_polycurveModeSegments, "Whole", "Segments");
                 OptionToggle optDelete = new OptionToggle(_deleteInput, "No", "Yes");
@@ -95,17 +105,10 @@ namespace CADacombs.Commands.Modeling.Curves
                     if (res == GetResult.Number)
                     {
                         double num = go.Number();
-                        if (num >= 0.0)
-                        {
-                            _limitDev = true;
-                            optLimitDev.CurrentValue = true;
-                            _devTol = num;
-                            optDevTol.CurrentValue = num;
-                        }
-                        else
-                        {
-                            RhinoApp.WriteLine("Deviation tolerance must be >= 0.");
-                        }
+                        _limitDev = true;
+                        optLimitDev.CurrentValue = true;
+                        _devTol = num < 0.0 ? CurveConvertUtils.GetDefaultDevTol(doc) : num;
+                        optDevTol.CurrentValue = _devTol;
                         continue;
                     }
 
@@ -122,7 +125,18 @@ namespace CADacombs.Commands.Modeling.Curves
                             }
                         }
                         else if (opt.Index == idxLimit) _limitDev = optLimitDev.CurrentValue;
-                        else if (opt.Index == idxTol) _devTol = optDevTol.CurrentValue;
+                        else if (opt.Index == idxTol)
+                        {
+                            if (optDevTol.CurrentValue < 0.0)
+                            {
+                                _devTol = CurveConvertUtils.GetDefaultDevTol(doc);
+                                optDevTol.CurrentValue = _devTol;
+                            }
+                            else
+                            {
+                                _devTol = optDevTol.CurrentValue;
+                            }
+                        }
                         else if (opt.Index == idxPresets)
                         {
                             if (CurveConvertUtils.RunDevTolPresetsMenu(doc, out double presetTol))

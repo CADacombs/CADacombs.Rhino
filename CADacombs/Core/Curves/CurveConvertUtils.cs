@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using Rhino;
 using Rhino.Geometry;
 using Rhino.Input;
@@ -9,11 +10,161 @@ using CADacombs.Core.Reporting;
 namespace CADacombs.Core.Curves
 {
     /// <summary>
-    /// Shared CLI tolerance-preset submenu and flat PolyCurve segment helpers
-    /// for standalone curve conversion commands (Line, Arc, Bezier, Uniform).
+    /// Shared CLI tolerance-preset submenu, document unit-scaling defaults,
+    /// and flat PolyCurve segment helpers for standalone curve conversion commands
+    /// (Line, Arc, Bezier, Uniform).
     /// </summary>
     public static class CurveConvertUtils
     {
+        public static double GetDocAbsTol(RhinoDoc doc)
+        {
+            RhinoDoc active = doc ?? RhinoDoc.ActiveDoc;
+            return (active != null && active.ModelAbsoluteTolerance > 0.0)
+                ? active.ModelAbsoluteTolerance
+                : 1e-3;
+        }
+
+        public static double GetDefaultDevTol(RhinoDoc doc)
+            => CleanScaledDouble(0.1 * GetDocAbsTol(doc));
+
+        public static double GetDefaultMinArcBulge(RhinoDoc doc)
+            => CleanScaledDouble(10.0 * GetDocAbsTol(doc));
+
+        public static double GetDefaultMinCurveLength(RhinoDoc doc)
+            => CleanScaledDouble(100.0 * GetDocAbsTol(doc));
+
+        public static double GetDefaultAngleTolDeg(RhinoDoc doc)
+        {
+            RhinoDoc active = doc ?? RhinoDoc.ActiveDoc;
+            return (active != null && active.ModelAngleToleranceDegrees > 0.0)
+                ? active.ModelAngleToleranceDegrees
+                : 1.0;
+        }
+
+        /// <summary>
+        /// Rounds floating-point scaling noise to 15 significant digits without losing
+        /// precision for small scientific tolerances (e.g. 1e-12 scaled to inches).
+        /// </summary>
+        public static double CleanScaledDouble(double val)
+        {
+            if (double.IsNaN(val) || double.IsInfinity(val) || val == 0.0)
+                return val;
+
+            return double.Parse(val.ToString("G15", CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>
+        /// Captures the document's unit system and its meters-per-unit scale factor
+        /// (including CustomUnits).
+        /// </summary>
+        public static void CaptureDocumentUnits(RhinoDoc doc, out UnitSystem units, out double metersPerUnit)
+        {
+            RhinoDoc active = doc ?? RhinoDoc.ActiveDoc;
+            if (active == null)
+            {
+                units = UnitSystem.Unset;
+                metersPerUnit = 0.0;
+                return;
+            }
+
+            units = active.ModelUnitSystem;
+            if (units == UnitSystem.None || units == UnitSystem.Unset)
+            {
+                metersPerUnit = 0.0;
+                return;
+            }
+
+            if (units == UnitSystem.CustomUnits)
+            {
+                if (active.GetCustomUnitSystem(true, out _, out double mpu) && mpu > 0.0)
+                    metersPerUnit = mpu;
+                else
+                    metersPerUnit = 0.0;
+                return;
+            }
+
+            double scaleToMeters = RhinoMath.UnitScale(units, UnitSystem.Meters);
+            metersPerUnit = (scaleToMeters > 0.0 && !double.IsNaN(scaleToMeters) && !double.IsInfinity(scaleToMeters))
+                ? scaleToMeters
+                : 0.0;
+        }
+
+        /// <summary>
+        /// Computes the scale factor to convert a distance stored in (fromUnits, fromMetersPerUnit)
+        /// into toDoc's current unit system. Returns 1.0 when units match or either side is dimensionless.
+        /// </summary>
+        public static double GetUnitScaleForDocument(
+            UnitSystem fromUnits,
+            double fromMetersPerUnit,
+            RhinoDoc toDoc,
+            out UnitSystem toUnits,
+            out double toMetersPerUnit)
+        {
+            CaptureDocumentUnits(toDoc, out toUnits, out toMetersPerUnit);
+
+            if (fromUnits == UnitSystem.Unset || fromUnits == UnitSystem.None ||
+                toUnits == UnitSystem.Unset || toUnits == UnitSystem.None)
+            {
+                return 1.0;
+            }
+
+            if (fromUnits == toUnits)
+            {
+                if (fromUnits != UnitSystem.CustomUnits)
+                    return 1.0;
+
+                if (fromMetersPerUnit > 0.0 && toMetersPerUnit > 0.0 &&
+                    Math.Abs(fromMetersPerUnit - toMetersPerUnit) > 1e-12 * Math.Max(fromMetersPerUnit, toMetersPerUnit))
+                {
+                    return fromMetersPerUnit / toMetersPerUnit;
+                }
+                return 1.0;
+            }
+
+            if (fromUnits != UnitSystem.CustomUnits && toUnits != UnitSystem.CustomUnits)
+            {
+                double directScale = RhinoMath.UnitScale(fromUnits, toUnits);
+                return (directScale > 0.0 && !double.IsNaN(directScale) && !double.IsInfinity(directScale))
+                    ? directScale
+                    : 1.0;
+            }
+
+            if (fromMetersPerUnit > 0.0 && toMetersPerUnit > 0.0)
+                return fromMetersPerUnit / toMetersPerUnit;
+
+            return 1.0;
+        }
+
+        /// <summary>
+        /// Updates tracked unit-system state and scales a sticky distance value if the
+        /// active document's unit system changed.
+        /// </summary>
+        public static bool RescaleStickyDistance(
+            RhinoDoc doc,
+            ref UnitSystem trackedUnits,
+            ref double trackedMetersPerUnit,
+            ref double value)
+        {
+            double scale = GetUnitScaleForDocument(
+                trackedUnits, trackedMetersPerUnit, doc,
+                out UnitSystem curUnits, out double curMpu);
+
+            bool changed = (trackedUnits != curUnits) ||
+                           (curUnits == UnitSystem.CustomUnits &&
+                            Math.Abs(trackedMetersPerUnit - curMpu) > 1e-12 * Math.Max(1.0, curMpu));
+
+            trackedUnits = curUnits;
+            trackedMetersPerUnit = curMpu;
+
+            if (changed && Math.Abs(scale - 1.0) > 1e-12 && value > 0.0)
+            {
+                value = CleanScaledDouble(value * scale);
+                return true;
+            }
+
+            return false;
+        }
+
         /// <summary>
         /// Displays the shared DevTolPresets submenu with explicit preset names
         /// and live formatted values for symbolic / model-tolerance-based presets.
@@ -21,15 +172,15 @@ namespace CADacombs.Core.Curves
         public static bool RunDevTolPresetsMenu(RhinoDoc doc, out double selectedTol)
         {
             selectedTol = 0.0;
-            double docTol = doc != null ? doc.ModelAbsoluteTolerance : 1e-3;
+            double docTol = GetDocAbsTol(doc);
             int prec = doc != null ? doc.ModelDistanceDisplayPrecision : 4;
 
             double valRh0 = RhinoMath.ZeroTolerance;
             double val1e9 = 1e-9;
             double val1e6 = 1e-6;
-            double val01x = 0.1 * docTol;
+            double val01x = CleanScaledDouble(0.1 * docTol);
             double val1x = docTol;
-            double val10x = 10.0 * docTol;
+            double val10x = CleanScaledDouble(10.0 * docTol);
 
             using (var gp = new GetOption())
             {
