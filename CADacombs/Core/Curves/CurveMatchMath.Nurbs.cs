@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using Rhino;
 using Rhino.Geometry;
@@ -389,7 +389,9 @@ namespace CADacombs.Core.Curves
                     return false;
                 }
 
-                NurbsCurve polyArc = CreatePolynomialArcNurbs(origCrv, convArc, devTol);
+                NurbsCurve polyArc = (continuity >= 3 || minCpNeeded >= 8)
+                    ? CreatePolynomialArcNurbsG3(origCrv, convArc, devTol)
+                    : CreatePolynomialArcNurbs(origCrv, convArc, devTol);
                 if (polyArc == null)
                 {
                     errorMsg = "Failed to convert arc to NURBS.";
@@ -410,22 +412,23 @@ namespace CADacombs.Core.Curves
                 return false;
             }
 
-            // A degree-1 curve with SpanCt knot insertion alone remains piecewise linear and cannot achieve G1/G2 curvature
-            bool needsDegreeForSmoothness = ncWip.Degree == 1 && continuity >= 1;
+            // Degree-1 curves cannot achieve G1+, and Degree-2 curves have identically zero 3rd derivative (cannot achieve G3)
+            int minDegForContinuity = continuity >= 3 ? 3 : (continuity >= 1 ? 2 : 1);
+            bool needsDegreeForSmoothness = ncWip.Degree < minDegForContinuity;
 
             if (ncWip.Points.Count < minCpNeeded || needsDegreeForSmoothness)
             {
                 if (incrAsNeeded == 2)
                 {
                     bool isLine = origCrv.IsLinear(RhinoMath.ZeroTolerance);
-                    errorMsg = $"Result cannot be created because {(isLine ? lineNoun : noun)} requires more control points and Incr as needed is disabled.";
+                    errorMsg = $"Result cannot be created because {(isLine ? lineNoun : noun)} requires more control points or degree and Incr as needed is disabled.";
                     return false;
                 }
 
                 if (incrAsNeeded == 0) // Increase Degree
                 {
                     int targetDeg = Math.Max(ncWip.Degree + Math.Max(0, minCpNeeded - ncWip.Points.Count),
-                                             needsDegreeForSmoothness ? Math.Max(2, continuity) : ncWip.Degree);
+                                             needsDegreeForSmoothness ? Math.Max(minDegForContinuity, continuity) : ncWip.Degree);
                     if (targetDeg > ncWip.Degree)
                     {
                         bool isSingleSpanPoly = ncWip.SpanCount == 1 && !ncWip.IsRational;
@@ -442,7 +445,9 @@ namespace CADacombs.Core.Curves
                 {
                     if (needsDegreeForSmoothness)
                     {
-                        int smoothDeg = Math.Min(3, Math.Max(2, minCpNeeded - 1));
+                        int smoothDeg = continuity >= 3
+                            ? 3
+                            : Math.Min(3, Math.Max(2, minCpNeeded - 1));
                         if (smoothDeg > ncWip.Degree)
                             ncWip.IncreaseDegree(smoothDeg);
                     }
@@ -596,12 +601,18 @@ namespace CADacombs.Core.Curves
                 else
                     cand1.Dispose();
             }
+            else if (continuity == 3)
+            {
+                AddG3OneCurveCandidates(ncMod, modT1, crvRef, refT1, candidates);
+            }
 
             NurbsCurve winner = null;
             double bestAvgDev = double.MaxValue;
             double bestMaxDev = double.MaxValue;
 
-            int origInf = crvToMod.InflectionPoints()?.Length ?? 0;
+            bool origZeroStart = crvToMod.CurvatureAt(crvToMod.Domain.T0).Length <= 1e-6;
+            bool origZeroEnd = crvToMod.CurvatureAt(crvToMod.Domain.T1).Length <= 1e-6;
+            int origInf = preventExtraInflections ? CountEffectiveInflections(crvToMod, origZeroStart, origZeroEnd) : 0;
             var origInternalCont = preserveInternalContinuity ? GetInternalContinuities(ncMod, posTol, angleTolDeg, curvTolPct) : null;
 
             bool rejectedByInflection = false;
@@ -651,7 +662,9 @@ namespace CADacombs.Core.Curves
 
                 if (preventExtraInflections)
                 {
-                    int candInf = cand.Curve.InflectionPoints()?.Length ?? 0;
+                    bool candZeroStart = origZeroStart || (!modT1 && continuity >= 2 && cand.Curve.CurvatureAt(cand.Curve.Domain.T0).Length <= 1e-6);
+                    bool candZeroEnd = origZeroEnd || (modT1 && continuity >= 2 && cand.Curve.CurvatureAt(cand.Curve.Domain.T1).Length <= 1e-6);
+                    int candInf = CountEffectiveInflections(cand.Curve, candZeroStart, candZeroEnd);
                     if (candInf > origInf)
                     {
                         if (debug) RhinoApp.WriteLine($"    [Rejected] Added extra inflection points (Original: {origInf}, New: {candInf})");
@@ -876,14 +889,22 @@ namespace CADacombs.Core.Curves
                     cand1B.Dispose();
                 }
             }
+            else if (continuity == 3)
+            {
+                AddG3BothCurvesCandidates(ncWipA, modT1_A, ncWipB, modT1_B, ptAvg, tanTargetB, candidates, debug);
+            }
 
             (NurbsCurve ResultA, NurbsCurve ResultB) winner = (null, null);
             double bestAvgDevSum = double.MaxValue;
             double bestMaxDevA = double.MaxValue;
             double bestMaxDevB = double.MaxValue;
 
-            int origInfA = crvA.InflectionPoints()?.Length ?? 0;
-            int origInfB = crvB.InflectionPoints()?.Length ?? 0;
+            bool origZeroStartA = crvA.CurvatureAt(crvA.Domain.T0).Length <= 1e-6;
+            bool origZeroEndA = crvA.CurvatureAt(crvA.Domain.T1).Length <= 1e-6;
+            bool origZeroStartB = crvB.CurvatureAt(crvB.Domain.T0).Length <= 1e-6;
+            bool origZeroEndB = crvB.CurvatureAt(crvB.Domain.T1).Length <= 1e-6;
+            int origInfA = preventExtraInflections ? CountEffectiveInflections(crvA, origZeroStartA, origZeroEndA) : 0;
+            int origInfB = preventExtraInflections ? CountEffectiveInflections(crvB, origZeroStartB, origZeroEndB) : 0;
 
             var origInternalContA = preserveInternalContinuity ? GetInternalContinuities(ncWipA, posTol, angleTolDeg, curvTolPct) : null;
             var origInternalContB = preserveInternalContinuity ? GetInternalContinuities(ncWipB, posTol, angleTolDeg, curvTolPct) : null;
@@ -967,8 +988,12 @@ namespace CADacombs.Core.Curves
 
                 if (preventExtraInflections)
                 {
-                    int candInfA = candA.InflectionPoints()?.Length ?? 0;
-                    int candInfB = candB.InflectionPoints()?.Length ?? 0;
+                    bool candZeroStartA = origZeroStartA || (!modT1_A && continuity >= 2 && candA.CurvatureAt(candA.Domain.T0).Length <= 1e-6);
+                    bool candZeroEndA = origZeroEndA || (modT1_A && continuity >= 2 && candA.CurvatureAt(candA.Domain.T1).Length <= 1e-6);
+                    bool candZeroStartB = origZeroStartB || (!modT1_B && continuity >= 2 && candB.CurvatureAt(candB.Domain.T0).Length <= 1e-6);
+                    bool candZeroEndB = origZeroEndB || (modT1_B && continuity >= 2 && candB.CurvatureAt(candB.Domain.T1).Length <= 1e-6);
+                    int candInfA = CountEffectiveInflections(candA, candZeroStartA, candZeroEndA);
+                    int candInfB = CountEffectiveInflections(candB, candZeroStartB, candZeroEndB);
                     if (candInfA > origInfA || candInfB > origInfB)
                     {
                         if (debug) RhinoApp.WriteLine($"    [Rejected] Added extra inflection points (OrigA: {origInfA}, OrigB: {origInfB} | CandA: {candInfA}, CandB: {candInfB})");
@@ -1706,6 +1731,472 @@ namespace CADacombs.Core.Curves
                 if (!exists) unique.Add(v);
             }
             return unique;
+        }
+        // ==============================================================================
+        // EXACT 3D G3 (POSITION + TANGENT + CURVATURE + RATE OF CURVATURE / TORSION) SOLVERS
+        // ==============================================================================
+
+        /// <summary>
+        /// Converts an open circular arc into a non-rational Degree-7 NurbsCurve that satisfies
+        /// exact G3 continuity (position, tangent, 1/R curvature, and zero d(kappa)/ds and torsion)
+        /// at both endpoints while staying within 0.1 * ModelAbsoluteTolerance.
+        /// </summary>
+        private static NurbsCurve CreatePolynomialArcNurbsG3(Curve origCrv, Arc arc, double devTol)
+        {
+            NurbsCurve basePoly = CreatePolynomialArcNurbs(origCrv, arc, devTol);
+            if (basePoly == null)
+                return null;
+
+            if (basePoly.Degree < 7)
+                basePoly.IncreaseDegree(7);
+
+            while (basePoly.Points.Count < 8)
+                InsertInteriorKnotsSafely(basePoly, 8 - basePoly.Points.Count);
+
+            Point3d pStart = origCrv.PointAtStart;
+            Point3d pEnd = origCrv.PointAtEnd;
+            Vector3d tStart = origCrv.TangentAtStart;
+            Vector3d tEnd = origCrv.TangentAtEnd;
+            if (!tStart.Unitize() || !tEnd.Unitize())
+                return basePoly;
+
+            Vector3d kStart = (arc.Center - pStart);
+            Vector3d kEnd = (arc.Center - pEnd);
+            if (!kStart.Unitize() || !kEnd.Unitize() || arc.Radius <= RhinoMath.ZeroTolerance)
+                return basePoly;
+
+            kStart /= arc.Radius;
+            kEnd /= arc.Radius;
+            kStart -= (kStart * tStart) * tStart;
+            kEnd -= (kEnd * tEnd) * tEnd;
+
+            double wStart = GetNaturalForwardBoundarySpeed(basePoly, atT1: false);
+            double wEnd = GetNaturalForwardBoundarySpeed(basePoly, atT1: true);
+
+            NurbsCurve g3Poly = (NurbsCurve)basePoly.Duplicate();
+            if (TryApplyExactG3EndCondition(g3Poly, false, pStart, tStart, kStart, Vector3d.Zero, wStart, 0.0, 0.0) &&
+                TryApplyExactG3EndCondition(g3Poly, true, pEnd, tEnd, kEnd, Vector3d.Zero, wEnd, 0.0, 0.0) &&
+                g3Poly.IsValid)
+            {
+                basePoly.Dispose();
+                g3Poly.Domain = origCrv.Domain;
+                return g3Poly;
+            }
+
+            g3Poly.Dispose();
+            return basePoly;
+        }
+
+        /// <summary>
+        /// Counts interior curvature inflections while ignoring floating-point zero-flicker artifacts
+        /// reported by Curve.InflectionPoints() right at a zero-curvature (kappa = 0) boundary.
+        /// Genuine reverse-bend S-hooks near an endpoint are still counted and rejected.
+        /// </summary>
+        private static int CountEffectiveInflections(Curve crv, bool zeroCurvStart, bool zeroCurvEnd)
+        {
+            if (crv == null) return 0;
+            Point3d[] pts = crv.InflectionPoints();
+            if (pts == null || pts.Length == 0) return 0;
+            if (!zeroCurvStart && !zeroCurvEnd) return pts.Length;
+
+            Interval dom = crv.Domain;
+            double domLen = dom.Length;
+            if (domLen <= RhinoMath.ZeroTolerance) return 0;
+
+            double peakCurv = 0.0;
+            for (int i = 0; i <= 16; i++)
+            {
+                double kLen = crv.CurvatureAt(dom.ParameterAt(i / 16.0)).Length;
+                if (kLen > peakCurv) peakCurv = kLen;
+            }
+            if (peakCurv <= 1e-9) return 0;
+
+            double crvLen = Math.Max(crv.GetLength(), 1e-9);
+            double noiseCurvTol = Math.Max(1e-7, 1e-3 * peakCurv);
+            double reverseCurvTol = Math.Max(1e-8, 2e-4 * peakCurv);
+
+            int effectiveCount = 0;
+            for (int p = 0; p < pts.Length; p++)
+            {
+                if (!crv.ClosestPoint(pts[p], out double tInf))
+                {
+                    effectiveCount++;
+                    continue;
+                }
+
+                double u = (tInf - dom.T0) / domLen;
+                bool isBoundaryArtifact = false;
+
+                if (zeroCurvStart && (u <= 0.12 || pts[p].DistanceTo(crv.PointAtStart) <= 0.08 * crvLen))
+                {
+                    Vector3d kRef = crv.CurvatureAt(dom.ParameterAt(Math.Min(0.5, Math.Max(u + 0.10, 0.15))));
+                    if (kRef.Length <= 1e-9) kRef = crv.CurvatureAt(dom.Mid);
+                    Vector3d kDir = kRef;
+                    bool hasDir = kDir.Unitize();
+
+                    double maxSubCurv = 0.0;
+                    double maxRevCurv = 0.0;
+                    for (int s = 1; s <= 8; s++)
+                    {
+                        double ts = dom.T0 + (s / 9.0) * (tInf - dom.T0);
+                        Vector3d ks = crv.CurvatureAt(ts);
+                        double len = ks.Length;
+                        if (len > maxSubCurv) maxSubCurv = len;
+                        if (hasDir)
+                        {
+                            double proj = ks * kDir;
+                            if (proj < 0.0 && -proj > maxRevCurv) maxRevCurv = -proj;
+                        }
+                    }
+
+                    if (maxSubCurv <= noiseCurvTol || (hasDir && maxRevCurv <= reverseCurvTol))
+                        isBoundaryArtifact = true;
+                }
+
+                if (!isBoundaryArtifact && zeroCurvEnd && ((1.0 - u) <= 0.12 || pts[p].DistanceTo(crv.PointAtEnd) <= 0.08 * crvLen))
+                {
+                    Vector3d kRef = crv.CurvatureAt(dom.ParameterAt(Math.Max(0.5, Math.Min(u - 0.10, 0.85))));
+                    if (kRef.Length <= 1e-9) kRef = crv.CurvatureAt(dom.Mid);
+                    Vector3d kDir = kRef;
+                    bool hasDir = kDir.Unitize();
+
+                    double maxSubCurv = 0.0;
+                    double maxRevCurv = 0.0;
+                    for (int s = 1; s <= 8; s++)
+                    {
+                        double ts = tInf + (s / 9.0) * (dom.T1 - tInf);
+                        Vector3d ks = crv.CurvatureAt(ts);
+                        double len = ks.Length;
+                        if (len > maxSubCurv) maxSubCurv = len;
+                        if (hasDir)
+                        {
+                            double proj = ks * kDir;
+                            if (proj < 0.0 && -proj > maxRevCurv) maxRevCurv = -proj;
+                        }
+                    }
+
+                    if (maxSubCurv <= noiseCurvTol || (hasDir && maxRevCurv <= reverseCurvTol))
+                        isBoundaryArtifact = true;
+                }
+
+                if (!isBoundaryArtifact)
+                    effectiveCount++;
+            }
+
+            return effectiveCount;
+        }
+
+        private static double GetNaturalForwardBoundarySpeed(NurbsCurve nc, bool atT1)
+        {
+            double t = atT1 ? nc.Domain.T1 : nc.Domain.T0;
+            CurveEvaluationSide side = atT1 ? CurveEvaluationSide.Below : CurveEvaluationSide.Above;
+            Vector3d[] der = nc.DerivativeAt(t, 1, side);
+            if (der != null && der.Length > 1 && der[1].Length > RhinoMath.ZeroTolerance)
+                return der[1].Length;
+
+            int p = nc.Degree;
+            int n = nc.Points.Count;
+            if (!atT1)
+            {
+                double d1 = nc.Knots[p] - nc.Knots[p - 1];
+                double h = nc.Points[0].Location.DistanceTo(nc.Points[1].Location);
+                return d1 > RhinoMath.ZeroTolerance && h > RhinoMath.ZeroTolerance ? (p * h / d1) : 1.0;
+            }
+            else
+            {
+                double d1 = nc.Knots[n - 1] - nc.Knots[n - 2];
+                double h = nc.Points[n - 1].Location.DistanceTo(nc.Points[n - 2].Location);
+                return d1 > RhinoMath.ZeroTolerance && h > RhinoMath.ZeroTolerance ? (p * h / d1) : 1.0;
+            }
+        }
+
+        /// <summary>
+        /// Extracts intrinsic arc-length invariants (P, unit tangent T, curvature vector K, and
+        /// orthogonal 3rd arc-length derivative J_perp = (d^3 R / ds^3)_perp) at an endpoint of crv.
+        /// When reverseFlow is true, returns invariants oriented for reversed curve traversal (s -> -s),
+        /// flipping T -> -T and J_perp -> -J_perp while keeping K unchanged.
+        /// </summary>
+        private static bool ExtractIntrinsicG3AtEnd(
+            Curve crv,
+            bool atT1,
+            bool reverseFlow,
+            out Point3d pt,
+            out Vector3d unitTan,
+            out Vector3d curvVec,
+            out Vector3d jerkPerp)
+        {
+            pt = Point3d.Unset;
+            unitTan = Vector3d.Unset;
+            curvVec = Vector3d.Zero;
+            jerkPerp = Vector3d.Zero;
+            if (crv == null) return false;
+
+            double t = atT1 ? crv.Domain.T1 : crv.Domain.T0;
+            CurveEvaluationSide side = atT1 ? CurveEvaluationSide.Below : CurveEvaluationSide.Above;
+            Vector3d[] der = crv.DerivativeAt(t, 3, side);
+            if (der == null || der.Length < 2)
+                return false;
+
+            pt = new Point3d(der[0].X, der[0].Y, der[0].Z);
+            Vector3d r1 = der[1];
+            Vector3d r2 = der.Length > 2 ? der[2] : Vector3d.Zero;
+            Vector3d r3 = der.Length > 3 ? der[3] : Vector3d.Zero;
+
+            if (reverseFlow)
+            {
+                r1 = -r1;
+                r3 = -r3;
+            }
+
+            double v = r1.Length;
+            if (v <= RhinoMath.ZeroTolerance)
+                return false;
+
+            unitTan = r1 / v;
+            double vp = r2 * unitTan;
+            curvVec = (r2 - vp * unitTan) / (v * v);
+            curvVec -= (curvVec * unitTan) * unitTan;
+
+            Vector3d r3Perp = r3 - (r3 * unitTan) * unitTan;
+            jerkPerp = (r3Perp - (3.0 * v * vp) * curvVec) / (v * v * v);
+            jerkPerp -= (jerkPerp * unitTan) * unitTan;
+            return true;
+        }
+
+        /// <summary>
+        /// Sets the 4 boundary control points (0..3 at T0, or N-4..N-1 at T1) of a clamped rational
+        /// or non-rational B-spline of degree >= 3 so its forward parametric derivatives match the
+        /// intrinsic G3 invariants (ptTarget, fwdUnitTan, curvVec, fwdJerkPerp) at speed fwdSpeed > 0.
+        /// </summary>
+        private static bool TryApplyExactG3EndCondition(
+            NurbsCurve nc,
+            bool modT1,
+            Point3d ptTarget,
+            Vector3d fwdUnitTan,
+            Vector3d curvVec,
+            Vector3d fwdJerkPerp,
+            double fwdSpeed,
+            double tanAccelAlpha,
+            double tanJerkGamma)
+        {
+            if (nc == null || nc.Degree < 3 || nc.Points.Count < 4 || fwdSpeed <= RhinoMath.ZeroTolerance)
+                return false;
+
+            Vector3d T = fwdUnitTan;
+            if (!T.Unitize())
+                return false;
+
+            Vector3d K = curvVec - (curvVec * T) * T;
+            Vector3d Jp = fwdJerkPerp - (fwdJerkPerp * T) * T;
+            Vector3d Jfull = Jp - K.SquareLength * T;
+
+            // Construct forward parametric derivatives c1 = dR/dt, c2 = d2R/dt2, c3 = d3R/dt3:
+            //   dR/dt   = w * T
+            //   d2R/dt2 = alpha * T + w^2 * K
+            //   d3R/dt3 = gamma * T + 3*w*alpha * K + w^3 * J_full
+            double w2 = fwdSpeed * fwdSpeed;
+            double w3 = w2 * fwdSpeed;
+            Vector3d c0 = new Vector3d(ptTarget.X, ptTarget.Y, ptTarget.Z);
+            Vector3d c1 = fwdSpeed * T;
+            Vector3d c2 = (tanAccelAlpha * T) + (w2 * K);
+            Vector3d c3 = (tanJerkGamma * T) + ((3.0 * fwdSpeed * tanAccelAlpha) * K) + (w3 * Jfull);
+
+            int p = nc.Degree;
+            int n = nc.Points.Count;
+
+            // Map to local inward-from-boundary parameter (at T0: +t; at T1: u = T1 - t reverses odd derivatives)
+            double d1, d2, d3;
+            int i0, i1, i2, i3;
+            Vector3d b1, b2, b3;
+
+            if (!modT1)
+            {
+                double t0 = nc.Knots[p - 1];
+                d1 = nc.Knots[p] - t0;
+                d2 = nc.Knots[p + 1] - t0;
+                d3 = nc.Knots[p + 2] - t0;
+                i0 = 0; i1 = 1; i2 = 2; i3 = 3;
+                b1 = c1;
+                b2 = c2;
+                b3 = c3;
+            }
+            else
+            {
+                double t1 = nc.Knots[n - 1];
+                d1 = t1 - nc.Knots[n - 2];
+                d2 = t1 - nc.Knots[n - 3];
+                d3 = t1 - nc.Knots[n - 4];
+                i0 = n - 1; i1 = n - 2; i2 = n - 3; i3 = n - 4;
+                b1 = -c1;
+                b2 = c2;
+                b3 = -c3;
+            }
+
+            if (d1 <= RhinoMath.ZeroTolerance || d2 <= RhinoMath.ZeroTolerance || d3 <= RhinoMath.ZeroTolerance)
+                return false;
+
+            double wt0 = nc.Points.GetWeight(i0);
+            double wt1 = nc.Points.GetWeight(i1);
+            double wt2 = nc.Points.GetWeight(i2);
+            double wt3 = nc.Points.GetWeight(i3);
+            if (wt0 <= RhinoMath.ZeroTolerance || wt1 <= RhinoMath.ZeroTolerance ||
+                wt2 <= RhinoMath.ZeroTolerance || wt3 <= RhinoMath.ZeroTolerance)
+            {
+                return false;
+            }
+
+            Vector3d h0, h1, h2, h3;
+            if (!nc.IsRational && Math.Abs(wt0 - 1.0) <= 1e-12 && Math.Abs(wt1 - 1.0) <= 1e-12 &&
+                Math.Abs(wt2 - 1.0) <= 1e-12 && Math.Abs(wt3 - 1.0) <= 1e-12)
+            {
+                h0 = c0;
+                h1 = b1;
+                h2 = b2;
+                h3 = b3;
+            }
+            else
+            {
+                // Homogeneous 4D Leibniz expansion H = w * R => H^(k) = sum_{j=0}^k binom(k, j) w^(j) R^(k-j)
+                double wd1_0 = (p / d1) * (wt1 - wt0);
+                double wd1_1 = (p / d2) * (wt2 - wt1);
+                double wd1_2 = (p / d3) * (wt3 - wt2);
+                double wd2_0 = ((p - 1.0) / d1) * (wd1_1 - wd1_0);
+                double wd2_1 = ((p - 1.0) / d2) * (wd1_2 - wd1_1);
+                double wd3_0 = ((p - 2.0) / d1) * (wd2_1 - wd2_0);
+
+                h0 = wt0 * c0;
+                h1 = (wt0 * b1) + (wd1_0 * c0);
+                h2 = (wt0 * b2) + ((2.0 * wd1_0) * b1) + (wd2_0 * c0);
+                h3 = (wt0 * b3) + ((3.0 * wd1_0) * b2) + ((3.0 * wd2_0) * b1) + (wd3_0 * c0);
+            }
+
+            // Exact De Boor triangular inversion for boundary control points 0..3
+            Vector3d hq0 = h0;
+            Vector3d hq1_0 = h1;
+            Vector3d hq1 = hq0 + (d1 / p) * hq1_0;
+
+            Vector3d hq1_1 = hq1_0 + (d1 / (p - 1.0)) * h2;
+            Vector3d hq2 = hq1 + (d2 / p) * hq1_1;
+
+            Vector3d hq2_1 = h2 + (d1 / (p - 2.0)) * h3;
+            Vector3d hq1_2 = hq1_1 + (d2 / (p - 1.0)) * hq2_1;
+            Vector3d hq3 = hq2 + (d3 / p) * hq1_2;
+
+            Point3d q0 = new Point3d(hq0.X / wt0, hq0.Y / wt0, hq0.Z / wt0);
+            Point3d q1 = new Point3d(hq1.X / wt1, hq1.Y / wt1, hq1.Z / wt1);
+            Point3d q2 = new Point3d(hq2.X / wt2, hq2.Y / wt2, hq2.Z / wt2);
+            Point3d q3 = new Point3d(hq3.X / wt3, hq3.Y / wt3, hq3.Z / wt3);
+
+            if (!q0.IsValid || !q1.IsValid || !q2.IsValid || !q3.IsValid)
+                return false;
+
+            nc.Points.SetPoint(i0, q0, wt0);
+            nc.Points.SetPoint(i1, q1, wt1);
+            nc.Points.SetPoint(i2, q2, wt2);
+            nc.Points.SetPoint(i3, q3, wt3);
+            return nc.IsValid;
+        }
+
+        private static void AddG3OneCurveCandidates(
+            NurbsCurve ncMod,
+            bool modT1,
+            Curve crvRef,
+            bool refT1,
+            List<(NurbsCurve Curve, string Desc)> candidates)
+        {
+            bool reverseRefFlow = (modT1 == refT1);
+            if (!ExtractIntrinsicG3AtEnd(crvRef, refT1, reverseRefFlow, out Point3d ptTarget, out Vector3d fwdTan, out Vector3d curvTarget, out Vector3d jerkPerpTarget))
+                return;
+
+            double baseSpeed = GetNaturalForwardBoundarySpeed(ncMod, modT1);
+
+            double tMod = modT1 ? ncMod.Domain.T1 : ncMod.Domain.T0;
+            CurveEvaluationSide sideMod = modT1 ? CurveEvaluationSide.Below : CurveEvaluationSide.Above;
+            Vector3d[] modDer = ncMod.DerivativeAt(tMod, 2, sideMod);
+            double natAlpha = (modDer != null && modDer.Length > 2) ? (modDer[2] * fwdTan) : 0.0;
+
+            double[] speedMults = { 1.0, 0.80, 0.62, 1.18 };
+            for (int i = 0; i < speedMults.Length; i++)
+            {
+                double spd = baseSpeed * speedMults[i];
+                if (spd <= RhinoMath.ZeroTolerance) continue;
+
+                NurbsCurve candZero = (NurbsCurve)ncMod.Duplicate();
+                if (TryApplyExactG3EndCondition(candZero, modT1, ptTarget, fwdTan, curvTarget, jerkPerpTarget, spd, 0.0, 0.0))
+                    candidates.Add((candZero, $"G3: Exact DeBoor (Speed x{speedMults[i]:F2})"));
+                else
+                    candZero.Dispose();
+
+                if (i == 0 && Math.Abs(natAlpha) > 1e-6)
+                {
+                    NurbsCurve candNat = (NurbsCurve)ncMod.Duplicate();
+                    if (TryApplyExactG3EndCondition(candNat, modT1, ptTarget, fwdTan, curvTarget, jerkPerpTarget, spd, natAlpha, 0.0))
+                        candidates.Add((candNat, "G3: Exact DeBoor (Natural Tangential Accel)"));
+                    else
+                        candNat.Dispose();
+                }
+            }
+        }
+
+        private static void AddG3BothCurvesCandidates(
+            NurbsCurve ncWipA,
+            bool modT1_A,
+            NurbsCurve ncWipB,
+            bool modT1_B,
+            Point3d ptAvg,
+            Vector3d tanTargetB,
+            List<(NurbsCurve CandA, NurbsCurve CandB, string Desc)> candidates,
+            bool debug)
+        {
+            Vector3d sharedFlow = modT1_B ? -tanTargetB : tanTargetB;
+            if (!sharedFlow.Unitize())
+                return;
+
+            if (!ExtractIntrinsicG3AtEnd(ncWipA, modT1_A, reverseFlow: !modT1_A, out _, out _, out Vector3d kA, out Vector3d jpA))
+                return;
+            if (!ExtractIntrinsicG3AtEnd(ncWipB, modT1_B, reverseFlow: modT1_B, out _, out _, out Vector3d kB, out Vector3d jpB))
+                return;
+
+            Vector3d kShared = 0.5 * (kA + kB);
+            kShared -= (kShared * sharedFlow) * sharedFlow;
+
+            Vector3d jpShared = 0.5 * (jpA + jpB);
+            jpShared -= (jpShared * sharedFlow) * sharedFlow;
+
+            if (debug)
+            {
+                RhinoApp.WriteLine($"[Debug] Shared G3 Curvature: {kShared} | Shared G3 JerkPerp: {jpShared}");
+            }
+
+            Vector3d fwdTanA = modT1_A ? sharedFlow : -sharedFlow;
+            Vector3d fwdJpA = modT1_A ? jpShared : -jpShared;
+
+            Vector3d fwdTanB = modT1_B ? -sharedFlow : sharedFlow;
+            Vector3d fwdJpB = modT1_B ? -jpShared : jpShared;
+
+            double baseSpdA = GetNaturalForwardBoundarySpeed(ncWipA, modT1_A);
+            double baseSpdB = GetNaturalForwardBoundarySpeed(ncWipB, modT1_B);
+
+            double[] speedMults = { 1.0, 0.82, 0.65, 1.15 };
+            for (int i = 0; i < speedMults.Length; i++)
+            {
+                double m = speedMults[i];
+                NurbsCurve candA = (NurbsCurve)ncWipA.Duplicate();
+                NurbsCurve candB = (NurbsCurve)ncWipB.Duplicate();
+
+                bool okA = TryApplyExactG3EndCondition(candA, modT1_A, ptAvg, fwdTanA, kShared, fwdJpA, baseSpdA * m, 0.0, 0.0);
+                bool okB = TryApplyExactG3EndCondition(candB, modT1_B, ptAvg, fwdTanB, kShared, fwdJpB, baseSpdB * m, 0.0, 0.0);
+
+                if (okA && okB)
+                {
+                    candidates.Add((candA, candB, $"Both G3: Exact DeBoor (Speed x{m:F2})"));
+                }
+                else
+                {
+                    candA.Dispose();
+                    candB.Dispose();
+                }
+            }
         }
 
     }

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using Rhino;
@@ -13,10 +13,12 @@ namespace CADacombs.Core.Curves
             public int Gap;
             public int G0;
             public int G1;
-            public int G2Plus;
+            public int G2;
+            public int G3Plus;
 
             public int BelowG1 => Gap + G0;
             public int BelowG2 => Gap + G0 + G1;
+            public int BelowG3 => Gap + G0 + G1 + G2;
         }
 
         // Backward-compatible 15-parameter overload
@@ -67,7 +69,8 @@ namespace CADacombs.Core.Curves
                 SimplifyCrvOptions.UniformIncreaseSpans,
                 SimplifyCrvOptions.ConvertToNonrational,
                 SimplifyCrvOptions.PreserveArcShapedCurves,
-                SimplifyCrvOptions.PreserveOtherRationalConics);
+                SimplifyCrvOptions.PreserveOtherRationalConics,
+                SimplifyCrvOptions.AbsorbMicroSegments);
         }
 
         // Backward-compatible 25-parameter overload (kept intact for existing reflection test binders)
@@ -128,10 +131,11 @@ namespace CADacombs.Core.Curves
                 SimplifyCrvOptions.UniformIncreaseSpans,
                 SimplifyCrvOptions.ConvertToNonrational,
                 SimplifyCrvOptions.PreserveArcShapedCurves,
-                SimplifyCrvOptions.PreserveOtherRationalConics);
+                SimplifyCrvOptions.PreserveOtherRationalConics,
+                SimplifyCrvOptions.AbsorbMicroSegments);
         }
 
-        // Full 30-parameter pipeline entry point (priorityMode: 0 = Simpler curve types, 1 = Joint continuity; -1 = use SimplifyCrvOptions.PriorityMode)
+        // Backward-compatible 30-parameter pipeline overload
         public static (Curve ResultCurve, int OriginalSegments, int NewSegments, double MaxDev) ExecutePipeline(
             Curve inputCurve,
             double distTol,
@@ -164,15 +168,92 @@ namespace CADacombs.Core.Curves
             bool preserveArcShapedCurves,
             bool preserveOtherRationalConics)
         {
+            return ExecutePipeline(
+                inputCurve,
+                distTol,
+                minKinkAngleDeg,
+                lineTol,
+                arcBulgeTol,
+                minSegLen,
+                doSpansToLines,
+                doSpansToArcs,
+                doSmoothJoints,
+                smoothJointsMode,
+                doSpansToBeziers,
+                targetDegrees,
+                doMakeUniform,
+                knotSplitMode,
+                doPolylineOutput,
+                smoothLineMode,
+                smoothArcMode,
+                smoothNurbsMode,
+                smoothIncrAsNeeded,
+                smoothPreventExtraInflections,
+                smoothPreserveInternalContinuity,
+                smoothMaxInternalContinuity,
+                smoothPreserveOpenEnds,
+                uniformTargetDegrees,
+                priorityMode,
+                bezierMatchInputDegree,
+                uniformIncreaseSpans,
+                convertToNonrational,
+                preserveArcShapedCurves,
+                preserveOtherRationalConics,
+                SimplifyCrvOptions.AbsorbMicroSegments);
+        }
+
+        // Full 31-parameter pipeline entry point (priorityMode: 0 = Simpler curve types, 1 = Joint continuity; -1 = use SimplifyCrvOptions.PriorityMode)
+        public static (Curve ResultCurve, int OriginalSegments, int NewSegments, double MaxDev) ExecutePipeline(
+            Curve inputCurve,
+            double distTol,
+            double minKinkAngleDeg,
+            double lineTol,
+            double arcBulgeTol,
+            double minSegLen,
+            bool doSpansToLines,
+            bool doSpansToArcs,
+            bool doSmoothJoints,
+            int smoothJointsMode,
+            bool doSpansToBeziers,
+            List<int> targetDegrees,
+            bool doMakeUniform,
+            int knotSplitMode,
+            bool doPolylineOutput,
+            int smoothLineMode,
+            int smoothArcMode,
+            int smoothNurbsMode,
+            int smoothIncrAsNeeded,
+            bool smoothPreventExtraInflections,
+            bool smoothPreserveInternalContinuity,
+            int smoothMaxInternalContinuity,
+            int smoothPreserveOpenEnds,
+            List<int> uniformTargetDegrees,
+            int priorityMode,
+            bool bezierMatchInputDegree,
+            bool uniformIncreaseSpans,
+            bool convertToNonrational,
+            bool preserveArcShapedCurves,
+            bool preserveOtherRationalConics,
+            bool absorbMicroSegments)
+        {
             if (inputCurve == null) return (null, 0, 0, 0.0);
 
             int effPriority = priorityMode >= 0 ? priorityMode : SimplifyCrvOptions.PriorityMode;
             bool prioritizeContinuity = effPriority == 1;
 
+            // When Convert to non-rational is off, arc-shaped curves and other rational conics are automatically preserved.
+            if (!convertToNonrational)
+            {
+                preserveArcShapedCurves = true;
+                preserveOtherRationalConics = true;
+            }
+
             List<int> effUniformDegrees = uniformTargetDegrees ?? SimplifyCrvOptions.UniformTargetDegrees;
             double docAbsTol = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelAbsoluteTolerance : 1e-3;
             double arcSampleTol = Math.Min(Math.Max(1e-6, 0.1 * docAbsTol), Math.Max(1e-6, distTol));
             int originalSegs = (inputCurve is PolyCurve pcOriginal) ? pcOriginal.SegmentCount : 1;
+
+            bool hasStrictInputPlane = PlanarityLockUtils.TryGetStrictPlane(inputCurve, out Plane inputStrictPlane);
 
             Curve currentCurve = inputCurve.DuplicateCurve();
             double globalMaxDev = 0.0;
@@ -537,6 +618,18 @@ namespace CADacombs.Core.Curves
                 }
             }
 
+            void RunMicroSegmentAbsorptionIfEnabled()
+            {
+                if (!absorbMicroSegments || minSegLen <= RhinoMath.ZeroTolerance)
+                    return;
+
+                ApplyStepIfValid(c => MicroSegmentAbsorber.AbsorbMicroSegments(
+                    c, inputCurve, minSegLen, distTol, lineTol, minKinkAngleDeg,
+                    targetDegrees, convertToNonrational, docAbsTol));
+            }
+
+            RunMicroSegmentAbsorptionIfEnabled();
+
             if (!prioritizeContinuity)
             {
                 // ==================================================================
@@ -563,6 +656,7 @@ namespace CADacombs.Core.Curves
                 if (knotSplitMode >= 1)
                 {
                     ApplyExactSplitStep(1);
+                    RunMicroSegmentAbsorptionIfEnabled();
                 }
 
                 // 4. CONVERT SECTIONS TO BEZIERS (lowest enabled degree within distTol, or matching input degree)
@@ -636,7 +730,7 @@ namespace CADacombs.Core.Curves
                     IEnumerable<int> allowedBez = null;
                     if (doSpansToBeziers && !bezierMatchInputDegree && targetDegrees != null && targetDegrees.Count > 0)
                     {
-                        allowedBez = (bezierDegreeWasReduced && smoothJointsMode <= 1)
+                        allowedBez = (bezierDegreeWasReduced && (smoothJointsMode <= 1 || smoothJointsMode == 3))
                             ? targetDegrees.Where(d => d <= maxBezDegAfter).ToList()
                             : targetDegrees;
                     }
@@ -672,6 +766,7 @@ namespace CADacombs.Core.Curves
                 if (knotSplitMode >= 1)
                 {
                     ApplyExactSplitStep(1);
+                    RunMicroSegmentAbsorptionIfEnabled();
                 }
 
                 Curve preAnalyticSeed = currentCurve.DuplicateCurve();
@@ -963,12 +1058,40 @@ namespace CADacombs.Core.Curves
                         baselineTiers = EvaluateContinuityTiers(baselineRef, docAbsTol);
                     }
 
+                    // 4b. CONTINUITY-PRESERVING LINE CLEANUP FOR SEGMENTS EXPOSED BY ARC EXTRACTION OR CURVATURE-BREAK SPLITTING
+                    if (doSpansToLines)
+                    {
+                        Func<Curve, bool> skipLineCurve = cv => cv is LineCurve || cv is PolylineCurve;
+                        SpanConversionUtils.CurveEvaluator guardedLineEval = span =>
+                        {
+                            var res = lineEval(span);
+                            if (res.Converted != null && res.Deviation > lineTol)
+                            {
+                                if (!ReferenceEquals(res.Converted, span))
+                                    res.Converted.Dispose();
+                                return (null, res.Deviation, res.Log);
+                            }
+                            return res;
+                        };
+
+                        TryApplyContinuityGuardedSpanStep(
+                            ref currentCurve, ref baselineRef, ref baselineTiers, ref anyGeometricChange,
+                            inputCurve, distTol, docAbsTol,
+                            c => ProcessSpans(
+                                c, guardedLineEval, skipLineCurve,
+                                false, 0.0, lineTol, minSegLen, 0.0, false, knotSplitMode).Curve,
+                            guardedLineEval,
+                            skipLineCurve,
+                            minSegLen);
+                    }
+
                     // 5. CONTINUITY-PRESERVING BEZIERS
                     bool hasBezierTargets = bezierMatchInputDegree || (targetDegrees != null && targetDegrees.Count > 0);
                     if (doSpansToBeziers && hasBezierTargets)
                     {
                         double jointLookupTol = Math.Max(1e-4, 2.0 * docAbsTol);
-                        List<Point3d> g2Pts = CollectHighContinuityPoints(currentCurve, docAbsTol);
+                        List<Point3d> g2Pts = CollectHighContinuityPoints(currentCurve, docAbsTol, 2);
+                        List<Point3d> g3Pts = CollectHighContinuityPoints(currentCurve, docAbsTol, 3);
                         Func<Curve, bool> skipBezierCurve = cv =>
                             cv is LineCurve ||
                             cv is PolylineCurve ||
@@ -980,19 +1103,34 @@ namespace CADacombs.Core.Curves
                             if (IsProtectedConicOrArcSpan(span, preserveArcShapedCurves, preserveOtherRationalConics))
                                 return (null, 0.0, "Skipped protected arc or rational conic span.");
 
-                            bool needCurv = HasNearbyPoint(g2Pts, span.PointAtStart, jointLookupTol) ||
+                            bool needG3 = HasNearbyPoint(g3Pts, span.PointAtStart, jointLookupTol) ||
+                                          HasNearbyPoint(g3Pts, span.PointAtEnd, jointLookupTol);
+                            bool needCurv = needG3 ||
+                                            HasNearbyPoint(g2Pts, span.PointAtStart, jointLookupTol) ||
                                             HasNearbyPoint(g2Pts, span.PointAtEnd, jointLookupTol);
                             var preserveType = needCurv
                                 ? KnotRemovalUtils.PreserveEndType.Curvature
                                 : KnotRemovalUtils.PreserveEndType.Tangency;
 
-                            var evalRes = ConvertToBezierLogic.TryConvert(
-                                span, targetDegrees, true, distTol,
-                                preserveType, convertToNonrational,
-                                includeLines: true, includeArcs: !preserveArcShapedCurves, includeOtherConical: true,
-                                includeRational: true, includeBeziers: true, debug: false,
-                                matchInputDegree: bezierMatchInputDegree);
-                            return (evalRes.Bezier, evalRes.Deviation, evalRes.Log);
+                            Curve shapeRef = (needCurv && span is NurbsCurve snc && snc.SpanCount > 1)
+                                ? TryExtractMatchingInputSubCurve(inputCurve, span, distTol)
+                                : null;
+                            try
+                            {
+                                var evalRes = ConvertToBezierLogic.TryConvert(
+                                    span, targetDegrees, true, distTol,
+                                    preserveType, convertToNonrational,
+                                    includeLines: true, includeArcs: !preserveArcShapedCurves, includeOtherConical: true,
+                                    includeRational: true, includeBeziers: true, debug: false,
+                                    matchInputDegree: bezierMatchInputDegree,
+                                    preserveEndG3: needG3,
+                                    shapeReference: shapeRef);
+                                return (evalRes.Bezier, evalRes.Deviation, evalRes.Log);
+                            }
+                            finally
+                            {
+                                shapeRef?.Dispose();
+                            }
                         };
 
                         TryApplyContinuityGuardedSpanStep(
@@ -1074,6 +1212,21 @@ namespace CADacombs.Core.Curves
                 else
                 {
                     standalonePlOut?.Dispose();
+                }
+            }
+
+            if (hasStrictInputPlane && anyGeometricChange)
+            {
+                Curve planarCandidate = PlanarityLockUtils.EnforceStrictPlanarity(currentCurve.DuplicateCurve(), inputStrictPlane);
+                if (planarCandidate != null && planarCandidate.IsValid &&
+                    CurveMatchMath.GetMaximumDeviation(inputCurve, planarCandidate) <= distTol)
+                {
+                    currentCurve.Dispose();
+                    currentCurve = planarCandidate;
+                }
+                else
+                {
+                    planarCandidate?.Dispose();
                 }
             }
 
@@ -1286,7 +1439,8 @@ namespace CADacombs.Core.Curves
                 if (lvl < 0) tiers.Gap++;
                 else if (lvl == 0) tiers.G0++;
                 else if (lvl == 1) tiers.G1++;
-                else tiers.G2Plus++;
+                else if (lvl == 2) tiers.G2++;
+                else tiers.G3Plus++;
             }
 
             if (crv is PolylineCurve plc)
@@ -1395,14 +1549,14 @@ namespace CADacombs.Core.Curves
                 if (ncB == null || ncA == null) return -1;
 
                 if (ContinuityUtils.IsGInfinity(ncA, tA, CurveEvaluationSide.Above, ncB, tB, CurveEvaluationSide.Below, angTol))
-                    return 2;
+                    return 3;
 
                 var vB = ContinuityUtils.GetContinuityVectorsAt(ncB, tB, CurveEvaluationSide.Below);
                 var vA = ContinuityUtils.GetContinuityVectorsAt(ncA, tA, CurveEvaluationSide.Above);
                 int? level = ContinuityUtils.GetContinuityLevel(vB, vA, posTol, angTol, angTol, curvTol);
 
                 if (!level.HasValue) return -1;
-                return Math.Min(2, level.Value);
+                return Math.Min(3, level.Value);
             }
             finally
             {
@@ -1835,6 +1989,7 @@ namespace CADacombs.Core.Curves
             if (candTiers.Gap > baselineTiers.Gap) return false;
             if (candTiers.BelowG1 > baselineTiers.BelowG1) return false;
             if (candTiers.BelowG2 > baselineTiers.BelowG2) return false;
+            if (candTiers.BelowG3 > baselineTiers.BelowG3) return false;
 
             if (baselineRef != null)
             {
@@ -1845,7 +2000,7 @@ namespace CADacombs.Core.Curves
                 for (int i = 0; i < candJoints.Count; i++)
                 {
                     var cj = candJoints[i];
-                    if (cj.Level >= 2) continue;
+                    if (cj.Level >= 3) continue;
 
                     bool foundNearbyBase = false;
                     int minNearbyBaseLvl = int.MaxValue;
@@ -2022,7 +2177,118 @@ namespace CADacombs.Core.Curves
             return false;
         }
 
-        private static List<Point3d> CollectHighContinuityPoints(Curve curve, double docAbsTol)
+        private static Curve TryExtractMatchingInputSubCurve(Curve inputCurve, Curve span, double distTol)
+        {
+            if (inputCurve == null || span == null || span.IsClosed)
+                return null;
+
+            Point3d pS = span.PointAtStart;
+            Point3d pE = span.PointAtEnd;
+            Point3d pMid = span.PointAt(span.Domain.Mid);
+            double spanLen = span.GetLength();
+            if (spanLen <= RhinoMath.ZeroTolerance)
+                return null;
+
+            double endTol = Math.Max(distTol * 1.25, 1e-4);
+
+            if (!inputCurve.IsClosed)
+            {
+                if (!inputCurve.ClosestPoint(pS, out double tS) ||
+                    !inputCurve.ClosestPoint(pE, out double tE) ||
+                    inputCurve.PointAt(tS).DistanceTo(pS) > endTol ||
+                    inputCurve.PointAt(tE).DistanceTo(pE) > endTol ||
+                    Math.Abs(tS - tE) <= RhinoMath.ZeroTolerance)
+                {
+                    return null;
+                }
+
+                Curve sub = tS < tE ? inputCurve.Trim(tS, tE) : inputCurve.Trim(tE, tS);
+                if (sub == null || !sub.IsValid)
+                {
+                    sub?.Dispose();
+                    return null;
+                }
+                if (tS > tE) sub.Reverse();
+
+                if (Math.Abs(sub.GetLength() - spanLen) <= 0.20 * spanLen &&
+                    CurveMatchMath.GetMaximumDeviation(sub, span) <= Math.Max(distTol * 1.5, 1e-3))
+                {
+                    return sub;
+                }
+                sub.Dispose();
+                return null;
+            }
+            else
+            {
+                Curve shifted = inputCurve.DuplicateCurve();
+                if (shifted == null) return null;
+
+                try
+                {
+                    if (!shifted.ClosestPoint(pS, out double tS) ||
+                        shifted.PointAt(tS).DistanceTo(pS) > endTol)
+                    {
+                        return null;
+                    }
+
+                    if (Math.Abs(tS - shifted.Domain.T0) > RhinoMath.ZeroTolerance &&
+                        Math.Abs(tS - shifted.Domain.T1) > RhinoMath.ZeroTolerance)
+                    {
+                        if (!shifted.ChangeClosedCurveSeam(tS))
+                            return null;
+                    }
+
+                    if (!shifted.ClosestPoint(pE, out double tE) ||
+                        shifted.PointAt(tE).DistanceTo(pE) > endTol)
+                    {
+                        return null;
+                    }
+
+                    Interval dom = shifted.Domain;
+                    Curve cFwd = (tE > dom.T0 + RhinoMath.ZeroTolerance && tE < dom.T1 - RhinoMath.ZeroTolerance)
+                        ? shifted.Trim(dom.T0, tE)
+                        : null;
+                    Curve cBwd = (tE > dom.T0 + RhinoMath.ZeroTolerance && tE < dom.T1 - RhinoMath.ZeroTolerance)
+                        ? shifted.Trim(tE, dom.T1)
+                        : null;
+                    cBwd?.Reverse();
+
+                    Curve best = null;
+                    double dFwd = (cFwd != null && cFwd.IsValid) ? cFwd.PointAt(cFwd.Domain.Mid).DistanceTo(pMid) : double.MaxValue;
+                    double dBwd = (cBwd != null && cBwd.IsValid) ? cBwd.PointAt(cBwd.Domain.Mid).DistanceTo(pMid) : double.MaxValue;
+
+                    if (dFwd <= dBwd && cFwd != null)
+                    {
+                        best = cFwd;
+                        cFwd = null;
+                    }
+                    else if (cBwd != null)
+                    {
+                        best = cBwd;
+                        cBwd = null;
+                    }
+
+                    cFwd?.Dispose();
+                    cBwd?.Dispose();
+
+                    if (best != null &&
+                        Math.Abs(best.GetLength() - spanLen) <= 0.20 * spanLen &&
+                        CurveMatchMath.GetMaximumDeviation(best, span) <= Math.Max(distTol * 1.5, 1e-3))
+                    {
+                        return best;
+                    }
+
+                    best?.Dispose();
+                    return null;
+                }
+                finally
+                {
+                    shifted.Dispose();
+                }
+            }
+        }
+
+        private static List<Point3d> CollectHighContinuityPoints(Curve curve, double docAbsTol, int minLevel = 2)
         {
             var pts = new List<Point3d>();
             if (curve == null) return pts;
@@ -2048,7 +2314,7 @@ namespace CADacombs.Core.Curves
                     var vB = ContinuityUtils.GetContinuityVectorsAt(ncB, tB, CurveEvaluationSide.Below);
                     var vA = ContinuityUtils.GetContinuityVectorsAt(ncA, tA, CurveEvaluationSide.Above);
                     int? lvl = ContinuityUtils.GetContinuityLevel(vB, vA, posTol, angTol, angTol, curvTol);
-                    if (lvl.HasValue && lvl.Value >= 2)
+                    if (lvl.HasValue && lvl.Value >= minLevel)
                         pts.Add(0.5 * (vB.Pt + vA.Pt));
                 }
                 finally

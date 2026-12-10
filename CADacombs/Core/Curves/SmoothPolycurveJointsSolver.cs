@@ -102,12 +102,20 @@ namespace CADacombs.Core.Curves
         }
 
         // ==============================================================================
-        // PRIMARY 0.2.12-alpha POLYMORPHIC SOLVER ENTRY POINT
+        // PRIMARY POLYMORPHIC SOLVER ENTRY POINTS (G1 / G2 / G3 + MULTI-CURVE CHAINS)
+        // continuityMode:
+        //   0 = G1 only
+        //   1 = G2 w/ G1 fallback
+        //   2 = G2 only
+        //   3 = G3 w/ G2, G1 fallback
+        //   4 = G3 only
+        // preserveOpenEnds:
+        //   0 = None, 1 = Position, 2 = Tangency, 3 = Curvature (G2), 4 = G3
         // ==============================================================================
 
         public static Curve Solve(
             PolyCurve polyCurve,
-            int continuityMode, // 0 = G1, 1 = G2WithG1Fallback, 2 = G2Only
+            int continuityMode,
             double minKinkAngle,
             double skipAngleTolDeg,
             double skipCurvTolPct,
@@ -129,6 +137,128 @@ namespace CADacombs.Core.Curves
         {
             if (polyCurve == null) return null;
 
+            if (!TryExtractWorkingSegments(polyCurve, out List<WorkingSegment> workList) || workList.Count < 2)
+            {
+                if (workList != null)
+                {
+                    foreach (var ws in workList) ws?.Curve?.Dispose();
+                }
+                return polyCurve;
+            }
+
+            double docTol = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelAbsoluteTolerance : 1e-3;
+            if (docTol <= RhinoMath.ZeroTolerance) docTol = 1e-3;
+
+            int n = workList.Count;
+            bool isClosed = polyCurve.IsClosed &&
+                            workList[n - 1].Curve.PointAtEnd.DistanceTo(workList[0].Curve.PointAtStart) <= Math.Max(docTol * 2.1, 1e-4);
+
+            bool hasStrictPlane = PlanarityLockUtils.TryGetStrictPlane(polyCurve, out Plane strictPlane);
+
+            using (Curve origPolySnapshot = polyCurve.DuplicateCurve())
+            {
+                Curve solved = SolveWorkingListCore(
+                    workList, isClosed, forceAssembleEvenIfUnchanged: false,
+                    hasStrictPlane, strictPlane, origPolySnapshot,
+                    continuityMode, minKinkAngle, skipAngleTolDeg, skipCurvTolPct,
+                    devTol, skipIfAlreadyAtContinuity, limitCrvDev,
+                    lineMode, arcMode, nurbsMode, incrAsNeeded,
+                    preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
+                    preserveOpenEnds, posTol, globalRefCurve, globalDevTol, debug,
+                    out bool modified);
+
+                if (!modified || solved == null)
+                {
+                    solved?.Dispose();
+                    return polyCurve;
+                }
+
+                return solved;
+            }
+        }
+
+        /// <summary>
+        /// Solves joint smoothing across an ordered chain of segments (supporting multi-curve selection,
+        /// micro-gap closure, single closed curves split at their seam, and strict 3D planarity locking).
+        /// </summary>
+        public static (Curve Result, bool Modified) SolveSegmentChain(
+            IReadOnlyList<Curve> rawSegments,
+            bool isClosedLoop,
+            bool forceAssembleResult,
+            int continuityMode,
+            double minKinkAngle,
+            double skipAngleTolDeg,
+            double skipCurvTolPct,
+            double devTol,
+            bool skipIfAlreadyAtContinuity,
+            bool limitCrvDev,
+            int lineMode,
+            int arcMode,
+            int nurbsMode,
+            int incrAsNeeded,
+            bool preventExtraInflections,
+            bool preserveInternalContinuity,
+            int maxInternalContinuity = 2,
+            int preserveOpenEnds = 2,
+            double posTol = -1.0,
+            bool debug = false)
+        {
+            if (rawSegments == null || rawSegments.Count == 0)
+                return (null, false);
+
+            if (!TryExtractWorkingSegmentsFromList(rawSegments, out List<WorkingSegment> workList) || workList.Count < 2)
+            {
+                if (workList != null)
+                {
+                    foreach (var ws in workList) ws?.Curve?.Dispose();
+                }
+                return (rawSegments.Count == 1 ? rawSegments[0]?.DuplicateCurve() : null, false);
+            }
+
+            bool hasStrictPlane = PlanarityLockUtils.TryGetGroupStrictPlane(rawSegments, out Plane strictPlane);
+
+            Curve solved = SolveWorkingListCore(
+                workList, isClosedLoop, forceAssembleResult,
+                hasStrictPlane, strictPlane, origPolySnapshot: null,
+                continuityMode, minKinkAngle, skipAngleTolDeg, skipCurvTolPct,
+                devTol, skipIfAlreadyAtContinuity, limitCrvDev,
+                lineMode, arcMode, nurbsMode, incrAsNeeded,
+                preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
+                preserveOpenEnds, posTol, globalRefCurve: null, globalDevTol: double.MaxValue, debug: debug,
+                out bool modified);
+
+            return (solved, modified);
+        }
+
+        private static Curve SolveWorkingListCore(
+            List<WorkingSegment> workList,
+            bool isClosed,
+            bool forceAssembleEvenIfUnchanged,
+            bool hasStrictPlane,
+            Plane strictPlane,
+            Curve origPolySnapshot,
+            int continuityMode,
+            double minKinkAngle,
+            double skipAngleTolDeg,
+            double skipCurvTolPct,
+            double devTol,
+            bool skipIfAlreadyAtContinuity,
+            bool limitCrvDev,
+            int lineMode,
+            int arcMode,
+            int nurbsMode,
+            int incrAsNeeded,
+            bool preventExtraInflections,
+            bool preserveInternalContinuity,
+            int maxInternalContinuity,
+            int preserveOpenEnds,
+            double posTol,
+            Curve globalRefCurve,
+            double globalDevTol,
+            bool debug,
+            out bool wasModified)
+        {
+            wasModified = false;
             double docTol = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelAbsoluteTolerance : 1e-3;
             if (docTol <= RhinoMath.ZeroTolerance) docTol = 1e-3;
 
@@ -138,22 +268,11 @@ namespace CADacombs.Core.Curves
             double effCurvTolPct = skipCurvTolPct > 0.0 ? skipCurvTolPct : MatchCrvOptions.DefaultCurvatureMagTolPct;
             double currentDevTol = (limitCrvDev && devTol > 0.0) ? devTol : double.MaxValue;
 
-            List<WorkingSegment> workList = null;
             List<Curve> origSegs = null;
-            Curve origPolySnapshot = null;
 
             try
             {
-                if (!TryExtractWorkingSegments(polyCurve, out workList) || workList.Count < 2)
-                {
-                    return polyCurve;
-                }
-
                 int n = workList.Count;
-                bool isClosed = polyCurve.IsClosed &&
-                                workList[n - 1].Curve.PointAtEnd.DistanceTo(workList[0].Curve.PointAtStart) <= Math.Max(docTol * 2.1, 1e-4);
-
-                origPolySnapshot = polyCurve.DuplicateCurve();
                 origSegs = new List<Curve>(n);
                 for (int i = 0; i < n; i++)
                     origSegs.Add(workList[i].Curve.DuplicateCurve());
@@ -196,8 +315,6 @@ namespace CADacombs.Core.Curves
                         {
                             bool isTrueDesignKink = true;
 
-                            // When smoothing after upstream simplification (globalRefCurve != null), verify whether
-                            // the original input curve actually had a kink >= minKinkAngle near this joint.
                             if (refNurbs != null && angleDeg < 60.0)
                             {
                                 Point3d jointPt = 0.5 * (vA.Pt + vB.Pt);
@@ -252,17 +369,16 @@ namespace CADacombs.Core.Curves
                     if (ownsRefNurbs) refNurbs.Dispose();
                 }
 
-                bool targetG2 = continuityMode >= 1;
-                bool allowG1Fallback = continuityMode <= 1;
+                bool tryG3 = continuityMode == 3 || continuityMode == 4;
+                bool tryG2 = continuityMode == 1 || continuityMode == 2 || continuityMode == 3;
+                bool tryG1 = continuityMode == 0 || continuityMode == 1 || continuityMode == 3;
                 bool anyReplaced = false;
 
                 // ----------------------------------------------------------------------
                 // PASS 1: Coupled 3-Segment Analytical Arc Refilleting (ArcMode == 1)
-                // Runs before pairwise matching when G1 is targeted, or under G2w/G1Fallback
-                // when at least one neighbor cannot deform to match the arc at G2.
                 // ----------------------------------------------------------------------
                 var deferredArcIndices = new List<int>();
-                if (arcMode == 1 && n >= 3 && continuityMode <= 1)
+                if (arcMode == 1 && n >= 3 && tryG1)
                 {
                     for (int s = 0; s < n; s++)
                     {
@@ -280,7 +396,7 @@ namespace CADacombs.Core.Curves
                         int idxNext = isClosed ? (s + 1) % n : s + 1;
                         if (idxPrev == idxNext) continue;
 
-                        if (continuityMode == 1 &&
+                        if ((tryG2 || tryG3) &&
                             CanNeighborReachArcG2(workList[idxPrev].Curve, true, segArc, lineMode, arcMode, nurbsMode, effPosTol, effCurvTolPct) &&
                             CanNeighborReachArcG2(workList[idxNext].Curve, false, segArc, lineMode, arcMode, nurbsMode, effPosTol, effCurvTolPct))
                         {
@@ -303,7 +419,7 @@ namespace CADacombs.Core.Curves
                 }
 
                 // ----------------------------------------------------------------------
-                // PASS 2: Polymorphic Pairwise Joint Smoothing via CurveMatchMath
+                // PASS 2: Polymorphic Pairwise Joint Smoothing (G3 -> G2 -> G1)
                 // ----------------------------------------------------------------------
                 for (int j = 0; j < jointCount; j++)
                 {
@@ -366,7 +482,31 @@ namespace CADacombs.Core.Curves
 
                     bool resolved = false;
 
-                    if (targetG2)
+                    if (tryG3)
+                    {
+                        Curve g3A, g3B;
+                        if (skipIfAlreadyAtContinuity && currentCont >= 3)
+                        {
+                            if (debug) RhinoApp.WriteLine($"Skipping Joint {jointLabel}: Already at G3 perfection.");
+                            resolved = true;
+                        }
+                        else if (TrySolvePairwiseJoint(
+                            workList, idxA, idxB, n, isClosed, origIsKink, minKinkAngle,
+                            canModA, canModB, 3, presA, presB,
+                            lineMode, arcMode, nurbsMode, incrAsNeeded,
+                            currentDevTol, preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
+                            effPosTol, effAngleTolDeg, effAngleTolRad, effCurvTolPct,
+                            origPolySnapshot, origSegs, globalRefCurve, globalDevTol, debug,
+                            out g3A, out g3B))
+                        {
+                            ApplyJointUpdate(workList, idxA, idxB, g3A, g3B);
+                            anyReplaced = true;
+                            resolved = true;
+                            if (debug) RhinoApp.WriteLine($"Joint {jointLabel}: G3 smoothing successful.");
+                        }
+                    }
+
+                    if (!resolved && tryG2)
                     {
                         Curve g2A, g2B;
                         if (skipIfAlreadyAtContinuity && currentCont >= 2)
@@ -390,7 +530,7 @@ namespace CADacombs.Core.Curves
                         }
                     }
 
-                    if (!resolved && allowG1Fallback)
+                    if (!resolved && tryG1)
                     {
                         Curve g1A, g1B;
                         if (skipIfAlreadyAtContinuity && currentCont >= 1)
@@ -421,11 +561,9 @@ namespace CADacombs.Core.Curves
                 }
 
                 // ----------------------------------------------------------------------
-                // PASS 3: Deferred Arc Refilleting Rescue (G2 w/ G1 Fallback)
-                // If an Arc between deformable NURBS neighbors failed G2/G1 in Pass 2
-                // because the joint point needed to slide, rescue via coupled refilleting.
+                // PASS 3: Deferred Arc Refilleting Rescue (when G1 fallback is enabled)
                 // ----------------------------------------------------------------------
-                if (continuityMode == 1 && arcMode == 1 && deferredArcIndices.Count > 0)
+                if (tryG1 && (tryG2 || tryG3) && arcMode == 1 && deferredArcIndices.Count > 0)
                 {
                     foreach (int s in deferredArcIndices)
                     {
@@ -456,16 +594,22 @@ namespace CADacombs.Core.Curves
                     }
                 }
 
-                if (!anyReplaced)
-                    return polyCurve;
+                if (!anyReplaced && !forceAssembleEvenIfUnchanged)
+                    return null;
 
                 Curve assembled = ReassemblePolyCurve(workList, isClosed, effPosTol, docTol);
                 if (assembled == null || !assembled.IsValid)
                 {
                     assembled?.Dispose();
-                    return polyCurve;
+                    return null;
                 }
 
+                if (hasStrictPlane)
+                {
+                    assembled = PlanarityLockUtils.EnforceStrictPlanarity(assembled, strictPlane);
+                }
+
+                wasModified = true;
                 return assembled;
             }
             finally
@@ -478,7 +622,6 @@ namespace CADacombs.Core.Curves
                 {
                     foreach (var os in origSegs) os?.Dispose();
                 }
-                origPolySnapshot?.Dispose();
             }
         }
 
@@ -498,60 +641,85 @@ namespace CADacombs.Core.Curves
                 int count = flat.SegmentCount;
                 if (count <= 0) return false;
 
-                int nextPlGroup = 0;
-                for (int i = 0; i < count; i++)
+                var rawList = new List<Curve>(count);
+                try
                 {
-                    // Note: flat.SegmentCurve(i) returns a sub-object wrapper tied to 'flat'.
-                    // Always create standalone Curve instances (m__parent == null) before flat.Dispose()!
-                    Curve rawSeg = flat.SegmentCurve(i);
-                    if (rawSeg == null || !rawSeg.IsValid)
+                    for (int i = 0; i < count; i++)
                     {
-                        foreach (var ws in segments) ws.Curve?.Dispose();
-                        segments.Clear();
-                        return false;
-                    }
-
-                    if (rawSeg is PolylineCurve plc && plc.PointCount >= 3)
-                    {
-                        int groupId = nextPlGroup++;
-                        int ptCount = plc.PointCount;
-                        for (int p = 0; p < ptCount - 1; p++)
+                        Curve s = flat.SegmentCurve(i)?.DuplicateCurve();
+                        if (s == null || !s.IsValid)
                         {
-                            Point3d p0 = plc.Point(p);
-                            Point3d p1 = plc.Point(p + 1);
-                            if (p0.DistanceTo(p1) <= RhinoMath.ZeroTolerance) continue;
-                            segments.Add(new WorkingSegment
-                            {
-                                Curve = new LineCurve(p0, p1),
-                                SourcePolylineGroupId = groupId
-                            });
-                        }
-                    }
-                    else
-                    {
-                        Curve standaloneSeg = rawSeg.DuplicateCurve();
-                        if (standaloneSeg == null || !standaloneSeg.IsValid)
-                        {
-                            standaloneSeg?.Dispose();
-                            foreach (var ws in segments) ws.Curve?.Dispose();
-                            segments.Clear();
+                            s?.Dispose();
                             return false;
                         }
-
-                        segments.Add(new WorkingSegment
-                        {
-                            Curve = standaloneSeg,
-                            SourcePolylineGroupId = -1
-                        });
+                        rawList.Add(s);
                     }
+                    return TryExtractWorkingSegmentsFromList(rawList, out segments);
                 }
-
-                return segments.Count > 0;
+                finally
+                {
+                    CurveConvertUtils.DisposeAll(rawList);
+                }
             }
             finally
             {
                 flat.Dispose();
             }
+        }
+
+        private static bool TryExtractWorkingSegmentsFromList(IReadOnlyList<Curve> rawSegments, out List<WorkingSegment> segments)
+        {
+            segments = new List<WorkingSegment>();
+            if (rawSegments == null || rawSegments.Count == 0)
+                return false;
+
+            int nextPlGroup = 0;
+            for (int i = 0; i < rawSegments.Count; i++)
+            {
+                Curve rawSeg = rawSegments[i];
+                if (rawSeg == null || !rawSeg.IsValid)
+                {
+                    foreach (var ws in segments) ws.Curve?.Dispose();
+                    segments.Clear();
+                    return false;
+                }
+
+                if (rawSeg is PolylineCurve plc && plc.PointCount >= 3)
+                {
+                    int groupId = nextPlGroup++;
+                    int ptCount = plc.PointCount;
+                    for (int p = 0; p < ptCount - 1; p++)
+                    {
+                        Point3d p0 = plc.Point(p);
+                        Point3d p1 = plc.Point(p + 1);
+                        if (p0.DistanceTo(p1) <= RhinoMath.ZeroTolerance) continue;
+                        segments.Add(new WorkingSegment
+                        {
+                            Curve = new LineCurve(p0, p1),
+                            SourcePolylineGroupId = groupId
+                        });
+                    }
+                }
+                else
+                {
+                    Curve standaloneSeg = rawSeg.DuplicateCurve();
+                    if (standaloneSeg == null || !standaloneSeg.IsValid)
+                    {
+                        standaloneSeg?.Dispose();
+                        foreach (var ws in segments) ws.Curve?.Dispose();
+                        segments.Clear();
+                        return false;
+                    }
+
+                    segments.Add(new WorkingSegment
+                    {
+                        Curve = standaloneSeg,
+                        SourcePolylineGroupId = -1
+                    });
+                }
+            }
+
+            return segments.Count > 0;
         }
 
         private static Curve ReassemblePolyCurve(List<WorkingSegment> workList, bool isClosed, double effPosTol, double docTol)
@@ -771,7 +939,7 @@ namespace CADacombs.Core.Curves
         {
             int otherJoint = workIsT1 ? GetLeftJoint(segIdx, n, isClosed) : GetRightJoint(segIdx, n, isClosed);
             if (otherJoint < 0)
-                return Math.Max(0, Math.Min(3, preserveOpenEnds));
+                return Math.Max(0, Math.Min(4, preserveOpenEnds));
 
             if (origIsKink[otherJoint])
                 return 1; // Position only at intentional design kinks
@@ -791,6 +959,8 @@ namespace CADacombs.Core.Curves
                 effAngleTolDeg,
                 effCurvTolPct);
 
+            if (level.HasValue && level.Value >= 3)
+                return 4; // Lock G3 so existing/previously smoothed G3 joints never degrade
             if (level.HasValue && level.Value >= 2)
                 return 3; // Lock Curvature so existing/previously smoothed G2 joints never degrade
 
@@ -875,7 +1045,8 @@ namespace CADacombs.Core.Curves
                 int? otherLevel = ContinuityUtils.GetContinuityLevel(
                     vCand, vOrig, ptTol, effAngleTolDeg, effAngleTolDeg, effCurvTolPct);
 
-                if (!otherLevel.HasValue || otherLevel.Value < 2)
+                int minReqLevel = requiredPres >= 4 ? 3 : 2;
+                if (!otherLevel.HasValue || otherLevel.Value < minReqLevel)
                 {
                     return false;
                 }
@@ -1115,7 +1286,10 @@ namespace CADacombs.Core.Curves
             {
                 foreach (Curve mc in modCurves)
                 {
-                    if (SampleMaxDistanceOneWay(mc, origPolySnapshot, 64) > currentDevTol)
+                    double fwdDev = origPolySnapshot != null
+                        ? SampleMaxDistanceOneWay(mc, origPolySnapshot, 64)
+                        : SampleMaxDistanceToCurveSet(mc, origSegs, 64);
+                    if (fwdDev > currentDevTol)
                         return false;
                 }
 

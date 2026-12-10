@@ -12,7 +12,7 @@ namespace CADacombs.Core.Curves
         public static UnitSystem LastUnitSystem { get; set; } = UnitSystem.Unset;
         public static double LastMetersPerUnit { get; set; } = 0.0;
 
-        // 0: G1, 1: G2WithG1Fallback, 2: G2Only
+        // 0: G1, 1: G2WithG1Fallback, 2: G2Only, 3: G3WithG2G1Fallback, 4: G3Only
         public static int ContinuityMode { get; set; } = 0;
 
         public static double MinKinkAngle { get; set; } = 5.0;
@@ -37,8 +37,12 @@ namespace CADacombs.Core.Curves
         // 0 = Deg, 1 = SpanCt, 2 = None
         public static int IncrAsNeeded { get; set; } = 0;
 
-        // 0 = None, 1 = Position, 2 = Tangency, 3 = Curvature
+        // 0 = None, 1 = Position, 2 = Tangency, 3 = Curvature, 4 = G3
         public static int PreserveOpenEnds { get; set; } = 2;
+
+        // Multi-curve chaining & micro-gap joining
+        public static bool JoinSeparateCurves { get; set; } = true;
+        public static double MaxJoinGap { get; set; } = -1.0;
 
         public static bool PreventExtraInflections { get; set; } = true;
         public static bool PreserveInternalContinuity { get; set; } = true;
@@ -48,6 +52,11 @@ namespace CADacombs.Core.Curves
 
         public static int PreviewThickness { get; set; } = 5;
         public static int AutoPreviewTimeout { get; set; } = 3;
+
+        // Viewport diagnostic overlay options (0 = All, 1 = Unmet / fallback, 2 = Off)
+        public static int JointPinMode { get; set; } = 0;
+        public static bool ShowMaxDevCallout { get; set; } = true;
+        public static bool ShowControlPolygons { get; set; } = true;
 
         public static bool ReportToClipboard { get; set; } = true;
         public static bool DeleteInput { get; set; } = true;
@@ -61,6 +70,8 @@ namespace CADacombs.Core.Curves
         public static double GetDefaultCurvMagTolPct() => MatchCrvOptions.DefaultCurvatureMagTolPct;
         public static double GetDefaultDevTol(RhinoDoc doc = null)
             => CurveConvertUtils.GetDefaultDevTol(doc);
+        public static double GetDefaultMaxJoinGap(RhinoDoc doc = null)
+            => CurveConvertUtils.CleanScaledDouble(2.0 * CurveConvertUtils.GetDocAbsTol(doc));
 
         /// <summary>
         /// Rescales any initialized sticky distance tolerances when the active document's unit system
@@ -87,6 +98,8 @@ namespace CADacombs.Core.Curves
             {
                 if (DevTol > 0.0)
                     DevTol = CurveConvertUtils.CleanScaledDouble(DevTol * scale);
+                if (MaxJoinGap > 0.0)
+                    MaxJoinGap = CurveConvertUtils.CleanScaledDouble(MaxJoinGap * scale);
 
                 // Keep RhinoMath.ZeroTolerance exact as a unitless floating-point zero threshold,
                 // while rescaling any user-specified physical position tolerance.
@@ -98,6 +111,8 @@ namespace CADacombs.Core.Curves
 
             if (DevTol <= 0.0)
                 DevTol = GetDefaultDevTol(active);
+            if (MaxJoinGap <= 0.0)
+                MaxJoinGap = GetDefaultMaxJoinGap(active);
             if (PosTol <= 0.0)
                 PosTol = GetDefaultPosTol();
             if (SkipAngleTolDeg <= 0.0)
@@ -130,6 +145,8 @@ namespace CADacombs.Core.Curves
 
             LimitCrvDev = false;
             DevTol = GetDefaultDevTol(active);
+            JoinSeparateCurves = true;
+            MaxJoinGap = GetDefaultMaxJoinGap(active);
 
             IncrAsNeeded = 0;
             PreventExtraInflections = true;
@@ -146,6 +163,9 @@ namespace CADacombs.Core.Curves
 
             PreviewThickness = 5;
             AutoPreviewTimeout = 3;
+            JointPinMode = 0;
+            ShowMaxDevCallout = true;
+            ShowControlPolygons = true;
 
             CurveConvertUtils.CaptureDocumentUnits(active, out UnitSystem curUnits, out double curMpu);
             LastUnitSystem = curUnits;
@@ -162,7 +182,7 @@ namespace CADacombs.Core.Curves
                 : UnitSystem.Unset;
             LastMetersPerUnit = settings.GetDouble("SmoothJoints_LastMetersPerUnit", LastMetersPerUnit);
 
-            ContinuityMode = Math.Max(0, Math.Min(2, settings.GetInteger("SmoothJoints_ContinuityMode", ContinuityMode)));
+            ContinuityMode = Math.Max(0, Math.Min(4, settings.GetInteger("SmoothJoints_ContinuityMode", ContinuityMode)));
 
             MinKinkAngle = settings.GetDouble("SmoothJoints_MinKinkAngle", MinKinkAngle);
             if (MinKinkAngle <= 0.0) MinKinkAngle = 5.0;
@@ -187,7 +207,11 @@ namespace CADacombs.Core.Curves
             ArcMode = Math.Max(0, Math.Min(2, settings.GetInteger("SmoothJoints_ArcMode", ArcMode)));
             NurbsMode = Math.Max(0, Math.Min(2, settings.GetInteger("SmoothJoints_NurbsMode", NurbsMode)));
             IncrAsNeeded = Math.Max(0, Math.Min(2, settings.GetInteger("SmoothJoints_IncrAsNeeded", IncrAsNeeded)));
-            PreserveOpenEnds = Math.Max(0, Math.Min(3, settings.GetInteger("SmoothJoints_PreserveOpenEnds", PreserveOpenEnds)));
+            PreserveOpenEnds = Math.Max(0, Math.Min(4, settings.GetInteger("SmoothJoints_PreserveOpenEnds", PreserveOpenEnds)));
+
+            JoinSeparateCurves = settings.GetBool("SmoothJoints_JoinSeparateCurves", JoinSeparateCurves);
+            MaxJoinGap = settings.GetDouble("SmoothJoints_MaxJoinGap", MaxJoinGap);
+            if (MaxJoinGap <= 0.0) MaxJoinGap = GetDefaultMaxJoinGap();
 
             PreventExtraInflections = settings.GetBool("SmoothJoints_PreventExtraInflections", PreventExtraInflections);
             PreserveInternalContinuity = settings.GetBool("SmoothJoints_PreserveInternalContinuity", PreserveInternalContinuity);
@@ -195,6 +219,9 @@ namespace CADacombs.Core.Curves
 
             PreviewThickness = Math.Max(1, Math.Min(100, settings.GetInteger("SmoothJoints_PreviewThickness", PreviewThickness)));
             AutoPreviewTimeout = Math.Max(1, Math.Min(60, settings.GetInteger("SmoothJoints_AutoPreviewTimeout", AutoPreviewTimeout)));
+            JointPinMode = Math.Max(0, Math.Min(2, settings.GetInteger("SmoothJoints_JointPinMode", JointPinMode)));
+            ShowMaxDevCallout = settings.GetBool("SmoothJoints_ShowMaxDevCallout", ShowMaxDevCallout);
+            ShowControlPolygons = settings.GetBool("SmoothJoints_ShowControlPolygons", ShowControlPolygons);
 
             DeleteInput = settings.GetBool("SmoothJoints_DeleteInput", DeleteInput);
             DuplicateAttributes = settings.GetBool("SmoothJoints_DuplicateAttributes", DuplicateAttributes);
@@ -225,12 +252,17 @@ namespace CADacombs.Core.Curves
             settings.SetInteger("SmoothJoints_NurbsMode", NurbsMode);
             settings.SetInteger("SmoothJoints_IncrAsNeeded", IncrAsNeeded);
             settings.SetInteger("SmoothJoints_PreserveOpenEnds", PreserveOpenEnds);
+            settings.SetBool("SmoothJoints_JoinSeparateCurves", JoinSeparateCurves);
+            settings.SetDouble("SmoothJoints_MaxJoinGap", MaxJoinGap);
             settings.SetBool("SmoothJoints_PreventExtraInflections", PreventExtraInflections);
             settings.SetBool("SmoothJoints_PreserveInternalContinuity", PreserveInternalContinuity);
             settings.SetInteger("SmoothJoints_MaxInternalContinuity", MaxInternalContinuity);
 
             settings.SetInteger("SmoothJoints_PreviewThickness", PreviewThickness);
             settings.SetInteger("SmoothJoints_AutoPreviewTimeout", AutoPreviewTimeout);
+            settings.SetInteger("SmoothJoints_JointPinMode", JointPinMode);
+            settings.SetBool("SmoothJoints_ShowMaxDevCallout", ShowMaxDevCallout);
+            settings.SetBool("SmoothJoints_ShowControlPolygons", ShowControlPolygons);
 
             settings.SetBool("SmoothJoints_DeleteInput", DeleteInput);
             settings.SetBool("SmoothJoints_DuplicateAttributes", DuplicateAttributes);

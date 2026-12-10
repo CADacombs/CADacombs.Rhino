@@ -74,6 +74,7 @@ namespace CADacombs.Commands.Modeling.Curves
 
                 var optDistTol = new OptionDouble(SimplifyCrvOptions.DistanceTolerance);
                 var optMinSegLen = new OptionDouble(SimplifyCrvOptions.MinSegmentLength);
+                var optAbsorbExisting = new OptionToggle(SimplifyCrvOptions.AbsorbMicroSegments, "No", "Yes");
                 var optMinKink = new OptionDouble(SimplifyCrvOptions.MinKinkAngle);
                 var optPriority = new OptionToggle(SimplifyCrvOptions.PriorityMode == 1, "SimplerCurveTypes", "JointContinuity");
                 var optDeleteInput = new OptionToggle(SimplifyCrvOptions.DeleteInput, "No", "Yes");
@@ -83,6 +84,7 @@ namespace CADacombs.Commands.Modeling.Curves
                 go.AddOptionDouble("MaxDistDev", ref optDistTol);
                 int idxPresets = go.AddOption("DevTolPresets");
                 go.AddOptionDouble("MinSegLen", ref optMinSegLen);
+                go.AddOptionToggle("AbsorbExisting", ref optAbsorbExisting);
                 go.AddOptionDouble("MinKink", ref optMinKink);
                 go.AddOptionToggle("Priority", ref optPriority);
                 go.AddOptionToggle("DeleteInput", ref optDeleteInput);
@@ -123,7 +125,7 @@ namespace CADacombs.Commands.Modeling.Curves
                         continue;
                     }
 
-                    ApplyCliOptionValues(doc, optDistTol, optMinSegLen, optMinKink, optPriority, optDeleteInput, optDupAttrs, optDebug);
+                    ApplyCliOptionValues(doc, optDistTol, optMinSegLen, optAbsorbExisting, optMinKink, optPriority, optDeleteInput, optDupAttrs, optDebug);
                     SimplifyCrvOptions.Save(this.Settings);
                     continue;
                 }
@@ -189,7 +191,8 @@ namespace CADacombs.Commands.Modeling.Curves
                         SimplifyCrvOptions.UniformIncreaseSpans,
                         SimplifyCrvOptions.ConvertToNonrational,
                         SimplifyCrvOptions.PreserveArcShapedCurves,
-                        SimplifyCrvOptions.PreserveOtherRationalConics
+                        SimplifyCrvOptions.PreserveOtherRationalConics,
+                        SimplifyCrvOptions.AbsorbMicroSegments
                     );
 
                     if (debugLog && crvSw != null)
@@ -287,6 +290,7 @@ namespace CADacombs.Commands.Modeling.Curves
             RhinoDoc doc,
             OptionDouble optDistTol,
             OptionDouble optMinSegLen,
+            OptionToggle optAbsorbExisting,
             OptionDouble optMinKink,
             OptionToggle optPriority,
             OptionToggle optDeleteInput,
@@ -300,6 +304,8 @@ namespace CADacombs.Commands.Modeling.Curves
             SimplifyCrvOptions.MinSegmentLength = optMinSegLen.CurrentValue < 0.0
                 ? SimplifyCrvOptions.GetDefaultMinSegLength(doc)
                 : Math.Max(optMinSegLen.CurrentValue, RhinoMath.ZeroTolerance);
+
+            SimplifyCrvOptions.AbsorbMicroSegments = optAbsorbExisting.CurrentValue;
 
             SimplifyCrvOptions.MinKinkAngle = optMinKink.CurrentValue < 0.0
                 ? 5.0

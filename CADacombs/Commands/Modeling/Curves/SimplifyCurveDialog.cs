@@ -33,6 +33,7 @@ namespace CADacombs.Commands.Modeling.Curves
         private Control _topSection;
         private TextBox _txtDistTol;
         private TextBox _txtMinSegLen;
+        private CheckBox _chkAbsorbMicroSegs;
         private TextBox _txtMinKinkAngle;
         private DropDown _dropPriority;
 
@@ -93,6 +94,9 @@ namespace CADacombs.Commands.Modeling.Curves
         private RadioButton _rbSmoothIntG3;
 
         // Tab 4: Diagnostics
+        private DropDown _dropJointPins;
+        private CheckBox _chkShowMaxDevCallout;
+        private CheckBox _chkShowControlPolygons;
         private Button _btnReport;
         private CheckBox _chkReportToClipboard;
         private CheckBox _chkDebug;
@@ -133,6 +137,10 @@ namespace CADacombs.Commands.Modeling.Curves
         private string _initLineDistTolText;
         private string _initArcBulgeTolText;
 
+        private bool _savedPreserveArcShaped = true;
+        private bool _savedPreserveOtherConics = true;
+        private MaxDevCalloutInfo _activeMaxDevCallout = MaxDevCalloutInfo.None;
+
         private bool _previewPending = false;
         private bool _isUpdatingTextProgrammatically = false;
         private bool _isSuppressingOptionEvents = false;
@@ -171,7 +179,8 @@ namespace CADacombs.Commands.Modeling.Curves
                                         _chkMakeUniform.Checked == true ||
                                         _dropKnotSplit.SelectedIndex > 0 ||
                                         _chkPolylineOutput.Checked == true ||
-                                        (_chkPolylineOutput.Checked == false && InputHasPolylines);
+                                        (_chkPolylineOutput.Checked == false && InputHasPolylines) ||
+                                        _chkAbsorbMicroSegs.Checked == true;
 
         public bool HasChanges { get; private set; }
         public bool DeleteInput => _chkDeleteInput?.Checked ?? SimplifyCrvOptions.DeleteInput;
@@ -189,6 +198,7 @@ namespace CADacombs.Commands.Modeling.Curves
         {
             public List<Curve> Curves;
             public double MaxDev;
+            public MaxDevCalloutInfo MaxDevCallout;
             public int ProcessedCount;
             public CurveStats OutStats;
             public JointStats OutJoints;
@@ -274,7 +284,7 @@ namespace CADacombs.Commands.Modeling.Curves
                 return probe.GetPreferredSize(inf).Width + 20f;
             }
             float row0TabW = MeasureTabBtnW("Analytic (3/3)") + MeasureTabBtnW("NURBS (3/3)") + 4f;
-            float row1TabW = MeasureTabBtnW("Joints (G2/1)") + MeasureTabBtnW("Diagnostics") + 4f;
+            float row1TabW = MeasureTabBtnW("Joints (G3/2/1)") + MeasureTabBtnW("Diagnostics") + 4f;
             float reqTabStripW = Math.Max(tabGridPref.Width, Math.Max(row0TabW, row1TabW));
 
             // Lock the tab content box height to the tallest tab (Joints) so switching tabs never jumps
@@ -368,6 +378,45 @@ namespace CADacombs.Commands.Modeling.Curves
             _conduit.NurbsColor = CurvePreviewPalette.NurbsColor;
 
             _conduit.PreviewThickness = GetPreviewThickness();
+
+            if (_dropJointPins != null)
+            {
+                int pinIdx = Math.Max(0, Math.Min(2, _dropJointPins.SelectedIndex));
+                _conduit.JointPinMode = (ContinuityPinMode)pinIdx;
+            }
+
+            if (_chkShowControlPolygons != null)
+                _conduit.ShowControlPolygon = _chkShowControlPolygons.Checked ?? true;
+
+            if (_chkShowMaxDevCallout != null)
+                _conduit.ShowMaxDevCallout = _chkShowMaxDevCallout.Checked ?? true;
+
+            bool smoothOn = _chkSmoothJoints?.Checked ?? true;
+            int smoothMode = _dropSmoothMode != null ? _dropSmoothMode.SelectedIndex : 1;
+            _conduit.TargetContinuityLevel = !smoothOn ? 1 : (smoothMode >= 3 ? 3 : (smoothMode >= 1 ? 2 : 1));
+
+            if (_txtMinKinkAngle != null && double.TryParse(_txtMinKinkAngle.Text, out double mk) && mk > 0.0)
+                _conduit.MinKinkAngleDeg = mk;
+            else
+                _conduit.MinKinkAngleDeg = SimplifyCrvOptions.MinKinkAngle > 0.0 ? SimplifyCrvOptions.MinKinkAngle : 5.0;
+        }
+
+        private void ApplyConduitCallout(MaxDevCalloutInfo callout, double displayMaxDev)
+        {
+            _activeMaxDevCallout = callout;
+            if (_conduit == null) return;
+
+            if (callout.IsValid && displayMaxDev > RhinoMath.ZeroTolerance)
+            {
+                int prec = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision : 4;
+                _conduit.MaxDevCallout = callout;
+                _conduit.MaxDevCalloutText = $"Max: {FormatUtils.FormatForReport(displayMaxDev, prec)}";
+            }
+            else
+            {
+                _conduit.MaxDevCallout = MaxDevCalloutInfo.None;
+                _conduit.MaxDevCalloutText = string.Empty;
+            }
         }
 
         private Drawable CreateColorSwatchButton(
@@ -491,7 +540,18 @@ namespace CADacombs.Commands.Modeling.Curves
                 Text = _initDistTolText,
                 ToolTip = "Maximum perpendicular distance deviation from the original curve."
             };
-            _txtMinSegLen = new TextBox { Text = _initMinSegLenText };
+            _txtMinSegLen = new TextBox
+            {
+                Text = _initMinSegLenText,
+                ToolTip = "Minimum segment length for newly simplified segments (and threshold for absorbing existing short segments when Absorb existing is checked)."
+            };
+
+            _chkAbsorbMicroSegs = new CheckBox
+            {
+                Text = "Absorb existing",
+                Checked = SimplifyCrvOptions.AbsorbMicroSegments,
+                ToolTip = "Also absorb existing segments shorter than Min seg len by merging or bridging them into adjacent segments within Max dist dev."
+            };
 
             _txtMinKinkAngle = new TextBox
             {
@@ -584,42 +644,62 @@ namespace CADacombs.Commands.Modeling.Curves
             _dropKnotSplit.Items.Add("Split at kinks and curvature breaks");
             _dropKnotSplit.SelectedIndex = Math.Max(0, Math.Min(2, SimplifyCrvOptions.KnotSplitMode));
 
+            _savedPreserveArcShaped = SimplifyCrvOptions.PreserveArcShapedCurves;
+            _savedPreserveOtherConics = SimplifyCrvOptions.PreserveOtherRationalConics;
+            bool initConvNonRat = SimplifyCrvOptions.ConvertToNonrational;
+
             _chkConvertToNonrational = new CheckBox
             {
                 Text = "Convert to non-rational",
-                Checked = SimplifyCrvOptions.ConvertToNonrational,
+                Checked = initConvNonRat,
                 ToolTip = "Convert rational NURBS spans (non-unit weights) to non-rational polynomial NURBS during Bezier and Uniform conversion."
             };
 
             _chkPreserveArcShaped = new CheckBox
             {
                 Text = "Preserve arc-shaped curves",
-                Checked = SimplifyCrvOptions.PreserveArcShapedCurves,
+                Checked = initConvNonRat ? _savedPreserveArcShaped : true,
                 ToolTip = "Prevent Bezier and Uniform conversion from modifying curves or spans that are circular arcs within ZeroTolerance."
+            };
+            _chkPreserveArcShaped.CheckedChanged += (s, e) =>
+            {
+                if (!_isSuppressingOptionEvents && (_chkConvertToNonrational.Checked ?? false))
+                    _savedPreserveArcShaped = _chkPreserveArcShaped.Checked ?? true;
             };
 
             _chkPreserveOtherConics = new CheckBox
             {
                 Text = "Preserve other rational conics",
-                Checked = SimplifyCrvOptions.PreserveOtherRationalConics,
+                Checked = initConvNonRat ? _savedPreserveOtherConics : true,
                 ToolTip = "Prevent Bezier and Uniform conversion from modifying rational elliptical, parabolic, or hyperbolic curves or spans within ZeroTolerance."
+            };
+            _chkPreserveOtherConics.CheckedChanged += (s, e) =>
+            {
+                if (!_isSuppressingOptionEvents && (_chkConvertToNonrational.Checked ?? false))
+                    _savedPreserveOtherConics = _chkPreserveOtherConics.Checked ?? true;
             };
 
             // --- TAB 3: JOINTS (aligned with SmoothCrvJointsDialog) ---
             _chkSmoothJoints = new CheckBox { Text = "Smooth joints", Checked = SimplifyCrvOptions.SmoothJoints };
 
-            _dropSmoothMode = new DropDown();
+            _dropSmoothMode = new DropDown
+            {
+                ToolTip = "Target joint continuity (single-span double-ended G3 Beziers require degree 7 or Span count increase)."
+            };
             _dropSmoothMode.Items.Add("G1 only");
             _dropSmoothMode.Items.Add("G2 w/ G1 fallback");
             _dropSmoothMode.Items.Add("G2 only");
-            _dropSmoothMode.SelectedIndex = Math.Max(0, Math.Min(2, SimplifyCrvOptions.SmoothJointsMode));
+            _dropSmoothMode.Items.Add("G3 w/ G2, G1 fallback");
+            _dropSmoothMode.Items.Add("G3 only");
+            _dropSmoothMode.SelectedIndex = Math.Max(0, Math.Min(4, SimplifyCrvOptions.SmoothJointsMode));
 
             _dropSmoothOpenEnds = new DropDown();
             _dropSmoothOpenEnds.Items.Add("None");
             _dropSmoothOpenEnds.Items.Add("Position");
             _dropSmoothOpenEnds.Items.Add("Tangency");
             _dropSmoothOpenEnds.Items.Add("Curvature");
-            _dropSmoothOpenEnds.SelectedIndex = Math.Max(0, Math.Min(3, SimplifyCrvOptions.SmoothPreserveOpenEnds));
+            _dropSmoothOpenEnds.Items.Add("G3");
+            _dropSmoothOpenEnds.SelectedIndex = Math.Max(0, Math.Min(4, SimplifyCrvOptions.SmoothPreserveOpenEnds));
 
             _dropSmoothLineMode = new DropDown();
             _dropSmoothLineMode.Items.Add("Lock");
@@ -666,7 +746,33 @@ namespace CADacombs.Commands.Modeling.Curves
             if (SimplifyCrvOptions.SmoothMaxInternalContinuity == 3) _rbSmoothIntG3.Checked = true;
             else _rbSmoothIntG2.Checked = true;
 
-            // --- TAB 4: DIAGNOSTICS (static, non-persistent) ---
+            // --- TAB 4: DIAGNOSTICS & VIEWPORT OVERLAYS ---
+            _dropJointPins = new DropDown
+            {
+                ToolTip = "Filter joint continuity badges in the viewport (Unmet / fallback hides intentional sharp corners and joints that reached target continuity)."
+            };
+            _dropJointPins.Items.Add("All");
+            _dropJointPins.Items.Add("Unmet / fallback");
+            _dropJointPins.Items.Add("Off");
+            _dropJointPins.SelectedIndex = Math.Max(0, Math.Min(2, SimplifyCrvOptions.JointPinMode));
+            _dropJointPins.SelectedIndexChanged += OnOverlaySettingChanged;
+
+            _chkShowMaxDevCallout = new CheckBox
+            {
+                Text = "Show max dev callout",
+                Checked = SimplifyCrvOptions.ShowMaxDevCallout,
+                ToolTip = "Draw a marker, deviation vector, and label at the worst-case deviation point in the viewport."
+            };
+            _chkShowMaxDevCallout.CheckedChanged += OnOverlaySettingChanged;
+
+            _chkShowControlPolygons = new CheckBox
+            {
+                Text = "Show control polygons",
+                Checked = SimplifyCrvOptions.ShowControlPolygons,
+                ToolTip = "Draw control polygons and control points on previewed Bezier and NURBS segments."
+            };
+            _chkShowControlPolygons.CheckedChanged += OnOverlaySettingChanged;
+
             _btnReport = new Button
             {
                 Text = "Report",
@@ -715,7 +821,14 @@ namespace CADacombs.Commands.Modeling.Curves
             _rblConversionState.SelectedKey = "On";
 
             _lblProcessedCount = new Label { Text = "Processed 0 curve(s)." };
-            _lblMaxDev = new Label { Text = "Max dev: 0.0", TextColor = Colors.DimGray };
+            _lblMaxDev = new Label
+            {
+                Text = "Max dev: 0.0",
+                TextColor = Colors.DimGray,
+                Cursor = Cursors.Pointer,
+                ToolTip = "Left-click: toggle Max dev viewport callout. Right-click: zoom active viewport to Max dev location."
+            };
+            _lblMaxDev.MouseUp += OnMaxDevLabelMouseUp;
             _progressBar = new ProgressBar { MinValue = 0, MaxValue = Math.Max(1, _inputCurves.Count), Value = 0, Height = 12 };
 
             _swatchFont = new Font(SystemFont.Bold, 8);
@@ -826,6 +939,7 @@ namespace CADacombs.Commands.Modeling.Curves
             _chkSpansToLines.CheckedChanged += OnOptionChanged;
             _chkSpansToArcs.CheckedChanged += OnOptionChanged;
             _chkPolylineOutput.CheckedChanged += OnOptionChanged;
+            _chkAbsorbMicroSegs.CheckedChanged += OnOptionChanged;
 
             _chkSpansToBeziers.CheckedChanged += OnOptionChanged;
             _chkBezierMatchInputDeg.CheckedChanged += OnOptionChanged;
@@ -885,14 +999,26 @@ namespace CADacombs.Commands.Modeling.Curves
         private void SetupLayout()
         {
             // 1. TOP FIXED SECTION
+            var minSegValAndAbsorb = new TableLayout
+            {
+                Spacing = new Size(6, 0),
+                Rows =
+                {
+                    new TableRow(
+                        new TableCell(_txtMinSegLen, true),
+                        new TableCell(_chkAbsorbMicroSegs, false)
+                    )
+                }
+            };
+
             var topGrid = new TableLayout { Spacing = new Size(5, 3) };
             topGrid.Rows.Add(new TableRow(
-                new TableCell(new Label { Text = "Max dist deviation", VerticalAlignment = VerticalAlignment.Center, ToolTip = "Maximum perpendicular distance deviation from the original curve." }, false),
+                new TableCell(new Label { Text = "Max dist dev", VerticalAlignment = VerticalAlignment.Center, ToolTip = "Maximum perpendicular distance deviation from the original curve." }, false),
                 new TableCell(_txtDistTol, true)
             ));
             topGrid.Rows.Add(new TableRow(
-                new TableCell(new Label { Text = "Min segment length", VerticalAlignment = VerticalAlignment.Center }, false),
-                new TableCell(_txtMinSegLen, true)
+                new TableCell(new Label { Text = "Min seg len", VerticalAlignment = VerticalAlignment.Center, ToolTip = "Minimum segment length for newly simplified segments and existing short-segment absorption." }, false),
+                new TableCell(minSegValAndAbsorb, true)
             ));
             topGrid.Rows.Add(new TableRow(
                 new TableCell(new Label { Text = "Min kink (°)", VerticalAlignment = VerticalAlignment.Center, ToolTip = "Minimum kink angle (degrees) preserved as an intentional corner across simplification and joint smoothing." }, false),
@@ -1015,8 +1141,16 @@ namespace CADacombs.Commands.Modeling.Curves
                     knotSplitDropRow,
                     CreateCenteredHairline(),
                     _chkConvertToNonrational,
-                    _chkPreserveArcShaped,
-                    _chkPreserveOtherConics
+                    new StackLayout
+                    {
+                        Padding = new Padding(16, 0, 0, 0),
+                        Spacing = 4,
+                        Items =
+                        {
+                            _chkPreserveArcShaped,
+                            _chkPreserveOtherConics
+                        }
+                    }
                 }
             };
 
@@ -1063,6 +1197,18 @@ namespace CADacombs.Commands.Modeling.Curves
             };
 
             // 5. TAB 4: DIAGNOSTICS
+            var jointPinsRow = new TableLayout
+            {
+                Spacing = new Size(6, 0),
+                Rows =
+                {
+                    new TableRow(
+                        new TableCell(new Label { Text = "Joint pins", VerticalAlignment = VerticalAlignment.Center }, false),
+                        new TableCell(_dropJointPins, true)
+                    )
+                }
+            };
+
             var reportRow = new StackLayout
             {
                 Orientation = Orientation.Horizontal,
@@ -1080,10 +1226,14 @@ namespace CADacombs.Commands.Modeling.Curves
             _diagContent = new StackLayout
             {
                 Padding = new Padding(7),
-                Spacing = 6,
+                Spacing = 5,
                 HorizontalContentAlignment = HorizontalAlignment.Stretch,
                 Items =
                 {
+                    jointPinsRow,
+                    _chkShowMaxDevCallout,
+                    _chkShowControlPolygons,
+                    CreateCenteredHairline(),
                     reportRow,
                     _chkDebug,
                     CreateCenteredHairline(),
@@ -1440,7 +1590,10 @@ namespace CADacombs.Commands.Modeling.Curves
             if (_chkSmoothJoints.Checked == true)
             {
                 string modeTag = _dropSmoothMode.SelectedIndex == 0 ? "G1"
-                    : (_dropSmoothMode.SelectedIndex == 1 ? "G2/1" : "G2");
+                    : _dropSmoothMode.SelectedIndex == 1 ? "G2/1"
+                    : _dropSmoothMode.SelectedIndex == 2 ? "G2"
+                    : _dropSmoothMode.SelectedIndex == 3 ? "G3/2/1"
+                    : "G3";
                 _tabButtons[2].Text = $"Joints ({modeTag})";
             }
             else
@@ -1653,6 +1806,7 @@ namespace CADacombs.Commands.Modeling.Curves
             _dropKnotSplit.Enabled = globalEnabled;
             _chkSmoothJoints.Enabled = globalEnabled;
             _chkPolylineOutput.Enabled = globalEnabled;
+            _chkAbsorbMicroSegs.Enabled = globalEnabled;
 
             _txtLineDistTol.Enabled = globalEnabled && (_chkSpansToLines.Checked ?? false);
             _txtArcBulgeTol.Enabled = globalEnabled && (_chkSpansToArcs.Checked ?? false);
@@ -1678,10 +1832,33 @@ namespace CADacombs.Commands.Modeling.Curves
             bool anyNurbsConversion = bezEnabled || uniformEnabled;
             if (_chkConvertToNonrational != null)
                 _chkConvertToNonrational.Enabled = anyNurbsConversion;
-            if (_chkPreserveArcShaped != null)
-                _chkPreserveArcShaped.Enabled = anyNurbsConversion;
-            if (_chkPreserveOtherConics != null)
-                _chkPreserveOtherConics.Enabled = anyNurbsConversion;
+
+            bool convNonRat = _chkConvertToNonrational?.Checked ?? true;
+            if (_chkPreserveArcShaped != null && _chkPreserveOtherConics != null)
+            {
+                bool prevSuppress = _isSuppressingOptionEvents;
+                _isSuppressingOptionEvents = true;
+                try
+                {
+                    if (!convNonRat)
+                    {
+                        _chkPreserveArcShaped.Checked = true;
+                        _chkPreserveOtherConics.Checked = true;
+                    }
+                    else
+                    {
+                        _chkPreserveArcShaped.Checked = _savedPreserveArcShaped;
+                        _chkPreserveOtherConics.Checked = _savedPreserveOtherConics;
+                    }
+                }
+                finally
+                {
+                    _isSuppressingOptionEvents = prevSuppress;
+                }
+
+                _chkPreserveArcShaped.Enabled = anyNurbsConversion && convNonRat;
+                _chkPreserveOtherConics.Enabled = anyNurbsConversion && convNonRat;
+            }
 
             if (_chkDuplicateAttributes != null)
                 _chkDuplicateAttributes.Enabled = !(_chkDeleteInput?.Checked ?? true);
@@ -1761,9 +1938,18 @@ namespace CADacombs.Commands.Modeling.Curves
             }
             SimplifyCrvOptions.UniformIncreaseSpans = _chkUniformIncreaseSpans.Checked ?? true;
 
-            SimplifyCrvOptions.ConvertToNonrational = _chkConvertToNonrational.Checked ?? true;
-            SimplifyCrvOptions.PreserveArcShapedCurves = _chkPreserveArcShaped.Checked ?? true;
-            SimplifyCrvOptions.PreserveOtherRationalConics = _chkPreserveOtherConics.Checked ?? true;
+            bool closedConvNonRat = _chkConvertToNonrational.Checked ?? true;
+            SimplifyCrvOptions.ConvertToNonrational = closedConvNonRat;
+            SimplifyCrvOptions.PreserveArcShapedCurves = closedConvNonRat
+                ? (_chkPreserveArcShaped.Checked ?? true)
+                : _savedPreserveArcShaped;
+            SimplifyCrvOptions.PreserveOtherRationalConics = closedConvNonRat
+                ? (_chkPreserveOtherConics.Checked ?? true)
+                : _savedPreserveOtherConics;
+
+            SimplifyCrvOptions.JointPinMode = Math.Max(0, Math.Min(2, _dropJointPins.SelectedIndex));
+            SimplifyCrvOptions.ShowMaxDevCallout = _chkShowMaxDevCallout.Checked ?? true;
+            SimplifyCrvOptions.ShowControlPolygons = _chkShowControlPolygons.Checked ?? true;
 
             SimplifyCrvOptions.DeleteInput = _chkDeleteInput.Checked ?? true;
             SimplifyCrvOptions.DuplicateAttributes = _chkDuplicateAttributes.Checked ?? true;
@@ -1784,6 +1970,7 @@ namespace CADacombs.Commands.Modeling.Curves
             SimplifyCrvOptions.SmoothMaxInternalContinuity = _rbSmoothIntG3.Checked ? 3 : 2;
 
             SimplifyCrvOptions.MergePolylines = _chkPolylineOutput.Checked ?? false;
+            SimplifyCrvOptions.AbsorbMicroSegments = _chkAbsorbMicroSegs.Checked ?? true;
 
             // Session-only static diagnostics and height state (not persisted to Rhino settings)
             ReportToClipboard = _chkReportToClipboard.Checked ?? true;
@@ -1801,6 +1988,33 @@ namespace CADacombs.Commands.Modeling.Curves
             if (_isSuppressingOptionEvents) return;
             UpdateControlEnableStates();
             UpdatePreview(true);
+        }
+
+        private void OnOverlaySettingChanged(object sender, EventArgs e)
+        {
+            if (_isSuppressingOptionEvents) return;
+            SimplifyCrvOptions.JointPinMode = Math.Max(0, Math.Min(2, _dropJointPins.SelectedIndex));
+            SimplifyCrvOptions.ShowMaxDevCallout = _chkShowMaxDevCallout.Checked ?? true;
+            SimplifyCrvOptions.ShowControlPolygons = _chkShowControlPolygons.Checked ?? true;
+            SyncConduitSettings();
+            RhinoDoc.ActiveDoc?.Views.Redraw();
+        }
+
+        private void OnMaxDevLabelMouseUp(object sender, MouseEventArgs e)
+        {
+            if (e.Buttons == MouseButtons.Alternate)
+            {
+                if (_activeMaxDevCallout.IsValid)
+                {
+                    CurvePreviewOverlayHelper.ZoomViewportToCallout(RhinoDoc.ActiveDoc, _activeMaxDevCallout, ResultCurves);
+                    e.Handled = true;
+                }
+            }
+            else if (e.Buttons == MouseButtons.Primary)
+            {
+                _chkShowMaxDevCallout.Checked = !(_chkShowMaxDevCallout.Checked ?? true);
+                e.Handled = true;
+            }
         }
 
         private void OnResetDefaultsClicked(object sender, EventArgs e)
@@ -1836,6 +2050,7 @@ namespace CADacombs.Commands.Modeling.Curves
                 _chkSpansToLines.Checked = SimplifyCrvOptions.ConvertLines;
                 _chkSpansToArcs.Checked = SimplifyCrvOptions.ConvertArcs;
                 _chkPolylineOutput.Checked = SimplifyCrvOptions.MergePolylines;
+                _chkAbsorbMicroSegs.Checked = SimplifyCrvOptions.AbsorbMicroSegments;
 
                 _chkSpansToBeziers.Checked = SimplifyCrvOptions.ConvertBeziers;
                 _chkBezierMatchInputDeg.Checked = SimplifyCrvOptions.BezierMatchInputDegree;
@@ -1848,13 +2063,19 @@ namespace CADacombs.Commands.Modeling.Curves
                 _chkUniformIncreaseSpans.Checked = SimplifyCrvOptions.UniformIncreaseSpans;
 
                 _dropKnotSplit.SelectedIndex = Math.Max(0, Math.Min(2, SimplifyCrvOptions.KnotSplitMode));
+                _savedPreserveArcShaped = SimplifyCrvOptions.PreserveArcShapedCurves;
+                _savedPreserveOtherConics = SimplifyCrvOptions.PreserveOtherRationalConics;
                 _chkConvertToNonrational.Checked = SimplifyCrvOptions.ConvertToNonrational;
                 _chkPreserveArcShaped.Checked = SimplifyCrvOptions.PreserveArcShapedCurves;
                 _chkPreserveOtherConics.Checked = SimplifyCrvOptions.PreserveOtherRationalConics;
 
+                _dropJointPins.SelectedIndex = Math.Max(0, Math.Min(2, SimplifyCrvOptions.JointPinMode));
+                _chkShowMaxDevCallout.Checked = SimplifyCrvOptions.ShowMaxDevCallout;
+                _chkShowControlPolygons.Checked = SimplifyCrvOptions.ShowControlPolygons;
+
                 _chkSmoothJoints.Checked = SimplifyCrvOptions.SmoothJoints;
-                _dropSmoothMode.SelectedIndex = Math.Max(0, Math.Min(2, SimplifyCrvOptions.SmoothJointsMode));
-                _dropSmoothOpenEnds.SelectedIndex = Math.Max(0, Math.Min(3, SimplifyCrvOptions.SmoothPreserveOpenEnds));
+                _dropSmoothMode.SelectedIndex = Math.Max(0, Math.Min(4, SimplifyCrvOptions.SmoothJointsMode));
+                _dropSmoothOpenEnds.SelectedIndex = Math.Max(0, Math.Min(4, SimplifyCrvOptions.SmoothPreserveOpenEnds));
                 _dropSmoothLineMode.SelectedIndex = Math.Max(0, Math.Min(2, SimplifyCrvOptions.SmoothLineMode));
                 _dropSmoothArcMode.SelectedIndex = Math.Max(0, Math.Min(2, SimplifyCrvOptions.SmoothArcMode));
                 _dropSmoothNurbsMode.SelectedIndex = Math.Max(0, Math.Min(2, SimplifyCrvOptions.SmoothNurbsMode));
@@ -1930,11 +2151,11 @@ namespace CADacombs.Commands.Modeling.Curves
             }
 
             string[] knotSplitNames = { "DoNotSplit", "Kinks", "KinksAndCurvBreaks" };
-            string[] smoothModeNames = { "G1Only", "G2wG1Fallback", "G2Only" };
+            string[] smoothModeNames = { "G1Only", "G2wG1Fallback", "G2Only", "G3wFallback", "G3Only" };
             string[] lineModeNames = { "Lock", "KeepAsLine", "ConvertToNURBS" };
             string[] arcModeNames = { "Lock", "KeepAsArc", "ConvertToNURBS" };
             string[] nurbsModeNames = { "Lock", "ExtendTrim", "Deform" };
-            string[] openEndNames = { "None", "Position", "Tangency", "Curvature" };
+            string[] openEndNames = { "None", "Position", "Tangency", "Curvature", "G3" };
 
             int incrIdx = (_chkSmoothIncrAsNeeded.Checked ?? false) ? (_rbSmoothDeg.Checked ? 0 : 1) : 2;
             string[] incrNames = { "Deg", "SpanCount", "None" };
@@ -1944,15 +2165,19 @@ namespace CADacombs.Commands.Modeling.Curves
             sb.AppendLine($"Doc      : AbsTol={docAbsTol:G} | AngleTol={docAngTol:G} deg | Units={units} | InputCurves={_inputCurves.Count}");
             string priorityName = _dropPriority.SelectedIndex == 1 ? "JointContinuity" : "SimplerCurveTypes";
             string bezTargetDesc = (_chkBezierMatchInputDeg.Checked == true) ? "MatchInput" : $"[{string.Join(",", bezDegs)}]";
-            sb.AppendLine($"Global   : Mode={(_rblConversionState.SelectedKey == "On" ? "Apply" : "Original")} | MaxDistDev={_txtDistTol.Text} | MinSegLen={_txtMinSegLen.Text} | MinKink={_txtMinKinkAngle.Text} deg | Priority={priorityName} | DeleteInput={OnOff(_chkDeleteInput)} (DupAttr={OnOff(_chkDuplicateAttributes)}) | Thk={GetPreviewThickness()} | T/O={GetPreviewTimeoutSec()}s");
+            sb.AppendLine($"Global   : Mode={(_rblConversionState.SelectedKey == "On" ? "Apply" : "Original")} | MaxDistDev={_txtDistTol.Text} | MinSegLen={_txtMinSegLen.Text} (AbsorbExisting={OnOff(_chkAbsorbMicroSegs)}) | MinKink={_txtMinKinkAngle.Text} deg | Priority={priorityName} | DeleteInput={OnOff(_chkDeleteInput)} (DupAttr={OnOff(_chkDuplicateAttributes)}) | Thk={GetPreviewThickness()} | T/O={GetPreviewTimeoutSec()}s");
             sb.AppendLine($"Analytic : Lines={OnOff(_chkSpansToLines)} (Tol={_txtLineDistTol.Text}) | Arcs={OnOff(_chkSpansToArcs)} (MinBulge={_txtArcBulgeTol.Text}) | MergePolylines={OnOff(_chkPolylineOutput)}");
             sb.AppendLine($"NURBS    : Beziers={OnOff(_chkSpansToBeziers)} {bezTargetDesc} | MakeUniform={OnOff(_chkMakeUniform)} [{string.Join(",", uniDegs)}] (IncrSpans={OnOff(_chkUniformIncreaseSpans)}) | KnotSplit={SafeName(knotSplitNames, _dropKnotSplit.SelectedIndex)}");
             sb.AppendLine($"           ConvertToNonRational={OnOff(_chkConvertToNonrational)} | PreserveArcShaped={OnOff(_chkPreserveArcShaped)} | PreserveOtherConics={OnOff(_chkPreserveOtherConics)}");
             sb.AppendLine($"Joints   : Smooth={OnOff(_chkSmoothJoints)} ({SafeName(smoothModeNames, _dropSmoothMode.SelectedIndex)}) | OpenEnds={SafeName(openEndNames, _dropSmoothOpenEnds.SelectedIndex)}");
             sb.AppendLine($"           Lines={SafeName(lineModeNames, _dropSmoothLineMode.SelectedIndex)} | Arcs={SafeName(arcModeNames, _dropSmoothArcMode.SelectedIndex)} | NURBS={SafeName(nurbsModeNames, _dropSmoothNurbsMode.SelectedIndex)} | Incr={incrNames[incrIdx]}");
             sb.AppendLine($"           RejectInflections={OnOff(_chkSmoothPreventInflections)} | PreserveKnotCont={OnOff(_chkSmoothPreserveInternalCont)} (thru {(_rbSmoothIntG3.Checked ? "G3" : "G2")})");
-            sb.AppendLine($"Diag     : Clipboard={OnOff(_chkReportToClipboard)} | DebugLog={OnOff(_chkDebug)}");
-            sb.AppendLine($"Results  : PreviewPending={_previewPending} | Processed={_lastProcessedCount}/{_inputCurves.Count} | HasChanges={HasChanges} | MaxDev={FormatUtils.FormatForReport(MaxDeviation, prec)} ({MaxDeviation:E3})");
+            string[] pinModeNames = { "All", "UnmetFallback", "Off" };
+            sb.AppendLine($"Diag     : JointPins={SafeName(pinModeNames, _dropJointPins.SelectedIndex)} | MaxDevCallout={OnOff(_chkShowMaxDevCallout)} | CtrlPolygons={OnOff(_chkShowControlPolygons)} | Clipboard={OnOff(_chkReportToClipboard)} | DebugLog={OnOff(_chkDebug)}");
+            string maxLocNote = _activeMaxDevCallout.IsValid
+                ? $" | MaxDevAt=Crv#{_activeMaxDevCallout.CurveIndex + 1} ({_activeMaxDevCallout.PreviewPoint.X:F3},{_activeMaxDevCallout.PreviewPoint.Y:F3},{_activeMaxDevCallout.PreviewPoint.Z:F3})"
+                : string.Empty;
+            sb.AppendLine($"Results  : PreviewPending={_previewPending} | Processed={_lastProcessedCount}/{_inputCurves.Count} | HasChanges={HasChanges} | MaxDev={FormatUtils.FormatForReport(MaxDeviation, prec)} ({MaxDeviation:E3}){maxLocNote}");
 
             if (_lastInStats != null && _lastOutStats != null)
             {
@@ -2003,6 +2228,7 @@ namespace CADacombs.Commands.Modeling.Curves
         private void DisposePreviousResults()
         {
             _conduit.PreviewCurves = null;
+            ApplyConduitCallout(MaxDevCalloutInfo.None, 0.0);
             if (ResultCurves != null)
             {
                 foreach (var c in ResultCurves)
@@ -2018,6 +2244,7 @@ namespace CADacombs.Commands.Modeling.Curves
         {
             _previewPending = true;
             _btnOk.Enabled = false;
+            ApplyConduitCallout(MaxDevCalloutInfo.None, 0.0);
 
             _btnPreview.Enabled = true;
             _btnPreview.TextColor = Colors.Red;
@@ -2149,6 +2376,7 @@ namespace CADacombs.Commands.Modeling.Curves
             }
 
             sb.Append("|P:").Append(_chkPolylineOutput.Checked == true ? '1' : '0');
+            sb.Append("|AM:").Append(_chkAbsorbMicroSegs.Checked == true ? '1' : '0');
 
             if (_chkSpansToBeziers.Checked == true)
             {
@@ -2252,6 +2480,7 @@ namespace CADacombs.Commands.Modeling.Curves
             ClearPreviewPending(entry.ProcessedCount, entry.MaxDev);
             UpdateFixedReportTable(_lastInStats, _lastOutStats, _lastInJoints, _lastOutJoints);
 
+            ApplyConduitCallout(entry.MaxDevCallout, entry.MaxDev);
             _conduit.PreviewCurves = ResultCurves;
             RhinoDoc.ActiveDoc?.Views.Redraw();
         }
@@ -2275,6 +2504,7 @@ namespace CADacombs.Commands.Modeling.Curves
                     {
                         Curves = CloneCurveList(_inputCurves),
                         MaxDev = 0.0,
+                        MaxDevCallout = MaxDevCalloutInfo.None,
                         ProcessedCount = _inputCurves.Count,
                         OutStats = _baselineInStats,
                         OutJoints = _baselineInJoints,
@@ -2349,6 +2579,7 @@ namespace CADacombs.Commands.Modeling.Curves
                 bool convNonRat = _chkConvertToNonrational.Checked ?? true;
                 bool presArcs = _chkPreserveArcShaped.Checked ?? true;
                 bool presOtherConics = _chkPreserveOtherConics.Checked ?? true;
+                bool absorbMicro = _chkAbsorbMicroSegs.Checked ?? true;
 
                 int curvesProcessed = 0;
                 foreach (var inputCurve in _inputCurves)
@@ -2395,7 +2626,8 @@ namespace CADacombs.Commands.Modeling.Curves
                         uniIncrSpans,
                         convNonRat,
                         presArcs,
-                        presOtherConics
+                        presOtherConics,
+                        absorbMicro
                     );
 
                     crvSw.Stop();
@@ -2404,10 +2636,37 @@ namespace CADacombs.Commands.Modeling.Curves
                     debugLines.Add(
                         $"[SimplifyCrv] Curve {curvesProcessed + 1}: {inType} ({result.OriginalSegments} segs) -> {outType} ({result.NewSegments} segs) | MaxDev={result.MaxDev:E3} | {crvSw.ElapsedMilliseconds} ms");
 
-                    MaxDeviation = Math.Max(MaxDeviation, result.MaxDev);
-                    Curve previewCurve = (result.ResultCurve != null && !ReferenceEquals(result.ResultCurve, inputCurve))
+                    bool wasNewGeom = result.ResultCurve != null && !ReferenceEquals(result.ResultCurve, inputCurve);
+                    Curve previewCurve = wasNewGeom
                         ? result.ResultCurve
                         : inputCurve.DuplicateCurve();
+
+                    if (wasNewGeom && result.MaxDev > RhinoMath.ZeroTolerance && result.MaxDev >= MaxDeviation)
+                    {
+                        double devSampleTol = Math.Max(1e-6, 0.1 * CurveConvertUtils.GetDocAbsTol(RhinoDoc.ActiveDoc));
+                        if (CurvePreviewOverlayHelper.TryFindPairMaxDeviation(
+                                inputCurve, previewCurve, devSampleTol,
+                                out double pairDev, out Point3d origPt, out Point3d prevPt))
+                        {
+                            double bestPairDev = Math.Max(result.MaxDev, pairDev);
+                            if (!_activeMaxDevCallout.IsValid || bestPairDev >= _activeMaxDevCallout.Deviation)
+                            {
+                                _activeMaxDevCallout = new MaxDevCalloutInfo
+                                {
+                                    IsValid = true,
+                                    Deviation = bestPairDev,
+                                    OriginalPoint = origPt,
+                                    PreviewPoint = prevPt,
+                                    CurveIndex = curvesProcessed
+                                };
+                            }
+                        }
+                    }
+
+                    MaxDeviation = Math.Max(MaxDeviation, result.MaxDev);
+                    if (_activeMaxDevCallout.IsValid && _activeMaxDevCallout.Deviation > MaxDeviation)
+                        MaxDeviation = _activeMaxDevCallout.Deviation;
+
                     ResultCurves.Add(previewCurve);
 
                     curvesProcessed++;
@@ -2424,10 +2683,13 @@ namespace CADacombs.Commands.Modeling.Curves
                                       MaxDeviation > RhinoMath.ZeroTolerance ||
                                       HasAnyStructuralDifference(_inputCurves, ResultCurves);
 
+                    var winningCallout = MaxDeviation > RhinoMath.ZeroTolerance ? _activeMaxDevCallout : MaxDevCalloutInfo.None;
+
                     var newEntry = new PreviewCacheEntry
                     {
                         Curves = CloneCurveList(ResultCurves),
                         MaxDev = MaxDeviation,
+                        MaxDevCallout = winningCallout,
                         ProcessedCount = curvesProcessed,
                         OutStats = outStats,
                         OutJoints = outJoints,
@@ -2453,6 +2715,7 @@ namespace CADacombs.Commands.Modeling.Curves
 
                     ClearPreviewPending(curvesProcessed, MaxDeviation);
                     UpdateFixedReportTable(_lastInStats, _lastOutStats, _lastInJoints, _lastOutJoints);
+                    ApplyConduitCallout(winningCallout, MaxDeviation);
                 }
                 else
                 {

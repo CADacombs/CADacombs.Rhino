@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -78,7 +78,25 @@ namespace CADacombs.Core.Curves
             var res = TryConvertCore(
                 crvIn, targetDegrees, limitDev, devTol, preserveEnds, convertToNonrational,
                 includeLines, includeArcs, includeOtherConical, includeRational, includeBeziers,
-                debug, trackBestFailureDev: false, matchInputDegree: matchInputDegree);
+                debug, trackBestFailureDev: false, matchInputDegree: matchInputDegree,
+                preserveEndG3: false, shapeReference: null);
+            return (res.Bezier, res.Deviation, res.Log);
+        }
+
+        // 15-parameter entry point supporting exact 3D G3 end preservation (deg >= 7) and pre-smoothed shape reference
+        public static (NurbsCurve Bezier, double Deviation, string Log) TryConvert(
+            Curve crvIn, List<int> targetDegrees, bool limitDev, double devTol,
+            KnotRemovalUtils.PreserveEndType preserveEnds, bool convertToNonrational,
+            bool includeLines, bool includeArcs, bool includeOtherConical,
+            bool includeRational, bool includeBeziers, bool debug,
+            bool matchInputDegree, bool preserveEndG3, Curve shapeReference = null)
+        {
+            var effPreserve = preserveEndG3 ? KnotRemovalUtils.PreserveEndType.Curvature : preserveEnds;
+            var res = TryConvertCore(
+                crvIn, targetDegrees, limitDev, devTol, effPreserve, convertToNonrational,
+                includeLines, includeArcs, includeOtherConical, includeRational, includeBeziers,
+                debug, trackBestFailureDev: false, matchInputDegree: matchInputDegree,
+                preserveEndG3: preserveEndG3, shapeReference: shapeReference);
             return (res.Bezier, res.Deviation, res.Log);
         }
 
@@ -91,10 +109,29 @@ namespace CADacombs.Core.Curves
             if (crvIn == null) return false;
             NurbsCurve nc = crvIn as NurbsCurve;
             if (nc == null || !nc.IsRational) return false;
+            if (crvIn.IsLinear(RhinoMath.ZeroTolerance)) return false;
 
             return crvIn.IsArc(RhinoMath.ZeroTolerance) ||
                    crvIn.IsEllipse(RhinoMath.ZeroTolerance) ||
                    IsParabolaOrHyperbola(crvIn);
+        }
+
+        private static bool HasUniformWeights(NurbsCurve nc)
+        {
+            if (nc == null || !nc.IsRational || nc.Points.Count == 0)
+                return true;
+
+            double w0 = nc.Points[0].Weight;
+            if (w0 <= RhinoMath.ZeroTolerance)
+                return false;
+
+            double tol = 1e-12 * Math.Max(1.0, Math.Abs(w0));
+            for (int i = 1; i < nc.Points.Count; i++)
+            {
+                if (Math.Abs(nc.Points[i].Weight - w0) > tol)
+                    return false;
+            }
+            return true;
         }
 
         // Backward-compatible 12-parameter detailed entry point
@@ -128,7 +165,8 @@ namespace CADacombs.Core.Curves
             KnotRemovalUtils.PreserveEndType preserveEnds, bool convertToNonrational,
             bool includeLines, bool includeArcs, bool includeOtherConical,
             bool includeRational, bool includeBeziers, bool debug,
-            bool trackBestFailureDev, bool matchInputDegree)
+            bool trackBestFailureDev, bool matchInputDegree,
+            bool preserveEndG3 = false, Curve shapeReference = null)
         {
             if (crvIn == null)
                 return (null, 0.0, true, "Input is null.");
@@ -193,10 +231,14 @@ namespace CADacombs.Core.Curves
                     ownsNcIn = !ReferenceEquals(ncIn, crvIn);
                 }
 
+                Curve evalRef = (shapeReference != null && shapeReference.IsValid) ? shapeReference : crvIn;
+
                 // 2. Resolve active target degrees
-                int minAllowedDeg = preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature
-                    ? 5
-                    : (matchInputDegree && ncIn.Degree == 1 ? 1 : 2);
+                int minAllowedDeg = preserveEndG3
+                    ? 7
+                    : (preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature
+                        ? 5
+                        : (matchInputDegree && ncIn.Degree == 1 ? 1 : 2));
 
                 List<int> activeTargets;
                 if (matchInputDegree)
@@ -275,9 +317,33 @@ namespace CADacombs.Core.Curves
                         }
                     }
 
-                    // Method A: Same-Degree Knot Removal (when multi-span and deg == ncIn.Degree)
+                    // Method 0: Exact de-rationalization for single-span rational-flagged curves whose weights are already uniform
                     bool exactKnotCollapse = false;
-                    if (canUseKnotRemoval && deg == ncIn.Degree)
+                    if (convertToNonrational && ncIn.SpanCount == 1 && ncIn.IsRational && deg == ncIn.Degree && HasUniformWeights(ncIn))
+                    {
+                        long tNr = sw.ElapsedMilliseconds;
+                        var nonRatCand = ncIn.DuplicateCurve() as NurbsCurve;
+                        if (nonRatCand != null &&
+                            nonRatCand.Points.MakeNonRational() &&
+                            nonRatCand.IsValid &&
+                            !nonRatCand.IsRational &&
+                            VerifyBezierEndContinuity(crvIn, nonRatCand, preserveEnds, angTol, curvTol) &&
+                            Curve.GetDistancesBetweenCurves(crvIn, nonRatCand, distTol, out double nrDev, out _, out _, out _, out _, out _))
+                        {
+                            NurbsCurve acceptedNr = nonRatCand;
+                            nonRatCand = null;
+                            ConsiderDegreeCandidate(
+                                acceptedNr, nrDev,
+                                $"Uniform-weight MakeNonRational deg {deg} succeeded in {sw.ElapsedMilliseconds - tNr}ms. Dev: {nrDev:E3}");
+
+                            if (bestAtDeg != null && limitDev && bestAtDegDev <= Math.Max(1e-7, 0.02 * activeDevTol))
+                                exactKnotCollapse = true;
+                        }
+                        nonRatCand?.Dispose();
+                    }
+
+                    // Method A: Same-Degree Knot Removal (when multi-span and deg == ncIn.Degree)
+                    if (!exactKnotCollapse && canUseKnotRemoval && deg == ncIn.Degree)
                     {
                         long t0 = sw.ElapsedMilliseconds;
                         double krTol = trackBestFailureDev ? double.MaxValue : activeDevTol;
@@ -291,8 +357,8 @@ namespace CADacombs.Core.Curves
                             if (optResult.OptimizedCurve.IsValid &&
                                 optResult.OptimizedCurve.SpanCount == 1 &&
                                 (!convertToNonrational || !optResult.OptimizedCurve.IsRational) &&
-                                VerifyBezierEndContinuity(crvIn, optResult.OptimizedCurve, preserveEnds, angTol, curvTol) &&
-                                Curve.GetDistancesBetweenCurves(crvIn, optResult.OptimizedCurve, distTol, out double krDev, out _, out _, out _, out _, out _))
+                                VerifyBezierEndContinuity(crvIn, optResult.OptimizedCurve, preserveEnds, angTol, curvTol, preserveEndG3) &&
+                                Curve.GetDistancesBetweenCurves(evalRef, optResult.OptimizedCurve, distTol, out double krDev, out _, out _, out _, out _, out _))
                             {
                                 NurbsCurve krCand = isNewInst
                                     ? optResult.OptimizedCurve
@@ -312,10 +378,39 @@ namespace CADacombs.Core.Curves
                         }
                     }
 
-                    // Method B: Analytical Cubic Bulge Fit (deg == 3) or G2 Bezier Fit (Curvature, deg >= 5)
+                    // Method B: Analytical Cubic Bulge Fit (deg == 3), G2 Bezier Fit (deg >= 5), or G3 Bezier Fit (deg >= 7)
                     if (!exactKnotCollapse)
                     {
-                        if (deg == 3 && preserveEnds != KnotRemovalUtils.PreserveEndType.Curvature)
+                        if (preserveEndG3 && deg >= 7)
+                        {
+                            long tG3 = sw.ElapsedMilliseconds;
+                            var g3Bez = TryG3BezierFit(crvIn, evalRef, deg, distTol, activeDevTol, docAngRad, docRelTol, out double g3Dev, allowEarlyReject);
+                            if (g3Bez != null)
+                            {
+                                ConsiderDegreeCandidate(
+                                    g3Bez, g3Dev,
+                                    $"G3 Bezier deg {deg} fit succeeded in {sw.ElapsedMilliseconds - tG3}ms. Dev: {g3Dev:E3}");
+                            }
+
+                            if (!ReferenceEquals(evalRef, crvIn))
+                            {
+                                var g3Direct = TryG3BezierFit(crvIn, crvIn, deg, distTol, activeDevTol, docAngRad, docRelTol, out _, allowEarlyReject);
+                                if (g3Direct != null)
+                                {
+                                    if (Curve.GetDistancesBetweenCurves(evalRef, g3Direct, distTol, out double g3DirRefDev, out _, out _, out _, out _, out _))
+                                    {
+                                        ConsiderDegreeCandidate(
+                                            g3Direct, g3DirRefDev,
+                                            $"G3 Bezier deg {deg} direct fit succeeded. Dev: {g3DirRefDev:E3}");
+                                    }
+                                    else
+                                    {
+                                        g3Direct.Dispose();
+                                    }
+                                }
+                            }
+                        }
+                        else if (deg == 3 && preserveEnds != KnotRemovalUtils.PreserveEndType.Curvature)
                         {
                             long t1 = sw.ElapsedMilliseconds;
                             var cubic = TryCubicBulgeFit(crvIn, distTol, activeDevTol, out double cubicDev, allowEarlyReject);
@@ -329,18 +424,36 @@ namespace CADacombs.Core.Curves
                         else if (preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature && deg >= 5)
                         {
                             long tG2 = sw.ElapsedMilliseconds;
-                            var g2Bez = TryG2BezierFit(crvIn, deg, distTol, activeDevTol, docAngRad, docRelTol, out double g2Dev, allowEarlyReject);
+                            var g2Bez = TryG2BezierFit(crvIn, deg, distTol, activeDevTol, docAngRad, docRelTol, out double g2Dev, allowEarlyReject, evalRef);
                             if (g2Bez != null)
                             {
                                 ConsiderDegreeCandidate(
                                     g2Bez, g2Dev,
                                     $"G2 Bezier deg {deg} fit succeeded in {sw.ElapsedMilliseconds - tG2}ms. Dev: {g2Dev:E3}");
                             }
+
+                            if (!ReferenceEquals(evalRef, crvIn))
+                            {
+                                var g2Direct = TryG2BezierFit(crvIn, deg, distTol, activeDevTol, docAngRad, docRelTol, out _, allowEarlyReject, crvIn);
+                                if (g2Direct != null)
+                                {
+                                    if (Curve.GetDistancesBetweenCurves(evalRef, g2Direct, distTol, out double g2DirRefDev, out _, out _, out _, out _, out _))
+                                    {
+                                        ConsiderDegreeCandidate(
+                                            g2Direct, g2DirRefDev,
+                                            $"G2 Bezier deg {deg} direct fit succeeded. Dev: {g2DirRefDev:E3}");
+                                    }
+                                    else
+                                    {
+                                        g2Direct.Dispose();
+                                    }
+                                }
+                            }
                         }
                     }
 
-                    // Method C: Native OpenNURBS Rebuild (competes whenever no exact collapse or alternative fit may improve)
-                    if (!exactKnotCollapse)
+                    // Method C: Native OpenNURBS Rebuild (competes whenever no exact collapse or alternative fit may improve; skipped for G3)
+                    if (!exactKnotCollapse && !preserveEndG3)
                     {
                         long t2 = sw.ElapsedMilliseconds;
                         var rebuilt = ncIn.Rebuild(deg + 1, deg, preserveTans);
@@ -357,8 +470,8 @@ namespace CADacombs.Core.Curves
                             }
 
                             if (endCondPassed &&
-                                VerifyBezierEndContinuity(crvIn, rebuilt, preserveEnds, 0.1 * docAngRad, Math.Max(0.1 * docRelTol, RhinoMath.ZeroTolerance)) &&
-                                Curve.GetDistancesBetweenCurves(crvIn, rebuilt, distTol, out double rebDev, out _, out _, out _, out _, out _))
+                                VerifyBezierEndContinuity(crvIn, rebuilt, preserveEnds, 0.1 * docAngRad, Math.Max(0.1 * docRelTol, RhinoMath.ZeroTolerance), preserveEndG3) &&
+                                Curve.GetDistancesBetweenCurves(evalRef, rebuilt, distTol, out double rebDev, out _, out _, out _, out _, out _))
                             {
                                 NurbsCurve rebCand = rebuilt;
                                 rebuilt = null;
@@ -431,9 +544,13 @@ namespace CADacombs.Core.Curves
             NurbsCurve cand,
             KnotRemovalUtils.PreserveEndType preserveEnds,
             double angTolRad,
-            double curvRelTol)
+            double curvRelTol,
+            bool preserveEndG3 = false)
         {
             if (cand == null) return false;
+
+            if (preserveEndG3)
+                return VerifyEndG3Continuity(crvIn, cand, angTolRad, curvRelTol);
 
             if (preserveEnds != KnotRemovalUtils.PreserveEndType.None)
             {
@@ -456,8 +573,134 @@ namespace CADacombs.Core.Curves
             return true;
         }
 
+        private static bool VerifyEndG3Continuity(Curve crvIn, NurbsCurve cand, double angTolRad, double curvRelTol)
+        {
+            if (!TryExtractIntrinsicG3(crvIn, false, false, out _, out Vector3d t0In, out Vector3d k0In, out Vector3d j0In) ||
+                !TryExtractIntrinsicG3(cand, false, false, out _, out Vector3d t0Out, out Vector3d k0Out, out Vector3d j0Out) ||
+                !TryExtractIntrinsicG3(crvIn, true, false, out _, out Vector3d t1In, out Vector3d k1In, out Vector3d j1In) ||
+                !TryExtractIntrinsicG3(cand, true, false, out _, out Vector3d t1Out, out Vector3d k1Out, out Vector3d j1Out))
+            {
+                return false;
+            }
+
+            if (Vector3d.VectorAngle(t0In, t0Out) > angTolRad ||
+                Vector3d.VectorAngle(t1In, t1Out) > angTolRad)
+            {
+                return false;
+            }
+
+            if (!CurvatureMatches(k0In, k0Out, curvRelTol) ||
+                !CurvatureMatches(k1In, k1Out, curvRelTol))
+            {
+                return false;
+            }
+
+            return JerkMatches(j0In, j0Out, curvRelTol) &&
+                   JerkMatches(j1In, j1Out, curvRelTol);
+        }
+
+        private static bool TryExtractIntrinsicG3(
+            Curve crv,
+            bool atT1,
+            bool reverseFlow,
+            out Point3d pt,
+            out Vector3d unitTan,
+            out Vector3d curvVec,
+            out Vector3d jerkPerp)
+        {
+            pt = Point3d.Unset;
+            unitTan = Vector3d.Unset;
+            curvVec = Vector3d.Zero;
+            jerkPerp = Vector3d.Zero;
+            if (crv == null) return false;
+
+            double t = atT1 ? crv.Domain.T1 : crv.Domain.T0;
+            CurveEvaluationSide side = atT1 ? CurveEvaluationSide.Below : CurveEvaluationSide.Above;
+            Vector3d[] der = crv.DerivativeAt(t, 3, side);
+            if (der == null || der.Length < 2)
+                return false;
+
+            pt = new Point3d(der[0].X, der[0].Y, der[0].Z);
+            Vector3d r1 = der[1];
+            Vector3d r2 = der.Length > 2 ? der[2] : Vector3d.Zero;
+            Vector3d r3 = der.Length > 3 ? der[3] : Vector3d.Zero;
+
+            if (reverseFlow)
+            {
+                r1 = -r1;
+                r3 = -r3;
+            }
+
+            double v = r1.Length;
+            if (v <= RhinoMath.ZeroTolerance)
+                return false;
+
+            unitTan = r1 / v;
+            double vp = r2 * unitTan;
+            curvVec = (r2 - vp * unitTan) / (v * v);
+            curvVec -= (curvVec * unitTan) * unitTan;
+
+            Vector3d r3Perp = r3 - (r3 * unitTan) * unitTan;
+            jerkPerp = (r3Perp - (3.0 * v * vp) * curvVec) / (v * v * v);
+            jerkPerp -= (jerkPerp * unitTan) * unitTan;
+            return true;
+        }
+
+        /// <summary>
+        /// Maps each interior sample's chord-axis progression onto the natural Bernstein step curve
+        /// Phi_m^d(u) = sum_{i=m}^d binom(d, i) (1-u)^(d-i) u^i (m = 3 for G2, m = 4 for G3) so
+        /// flat-boundary osculating fits start aligned in height on iteration 0.
+        /// </summary>
+        private static double[] BuildBernsteinStepParams(
+            Point3d[] samples,
+            Point3d p0,
+            Point3d pd,
+            double[] fallbackU,
+            int deg,
+            int stepOrderM,
+            double[] binom)
+        {
+            int nInner = samples.Length - 2;
+            var uOut = new double[nInner];
+            Vector3d chordVec = pd - p0;
+            double chordLenSq = chordVec.SquareLength;
+            if (chordLenSq <= RhinoMath.ZeroTolerance)
+            {
+                Array.Copy(fallbackU, uOut, nInner);
+                return uOut;
+            }
+
+            for (int k = 0; k < nInner; k++)
+            {
+                double prog = ((samples[k + 1] - p0) * chordVec) / chordLenSq;
+                if (prog <= 1e-4 || prog >= 1.0 - 1e-4)
+                {
+                    uOut[k] = fallbackU[k];
+                    continue;
+                }
+
+                double lo = 0.0, hi = 1.0;
+                for (int it = 0; it < 18; it++)
+                {
+                    double mid = 0.5 * (lo + hi);
+                    double om = 1.0 - mid;
+                    double phi = 0.0;
+                    for (int i = stepOrderM; i <= deg; i++)
+                        phi += binom[i] * Math.Pow(om, deg - i) * Math.Pow(mid, i);
+
+                    if (phi < prog) lo = mid;
+                    else hi = mid;
+                }
+                uOut[k] = 0.5 * (lo + hi);
+            }
+            return uOut;
+        }
+
         private static bool IsParabolaOrHyperbola(Curve crvIn)
         {
+            if (crvIn == null || crvIn.IsLinear(RhinoMath.ZeroTolerance))
+                return false;
+
             // Stage A: Fast-path for single-span degree-2 NurbsCurve
             if (crvIn is NurbsCurve nc && nc.SpanCount == 1 && nc.Degree == 2 && nc.Points.Count == 3)
             {
@@ -1040,11 +1283,14 @@ namespace CADacombs.Core.Curves
             double docAngRad,
             double docRelTol,
             out double minDev,
-            bool allowEarlyReject = true)
+            bool allowEarlyReject = true,
+            Curve shapeRef = null)
         {
             minDev = double.MaxValue;
             if (crvIn == null || deg < 5)
                 return null;
+
+            Curve sampleSource = (shapeRef != null && shapeRef.IsValid) ? shapeRef : crvIn;
 
             Point3d p0 = crvIn.PointAtStart;
             Point3d pd = crvIn.PointAtEnd;
@@ -1079,7 +1325,7 @@ namespace CADacombs.Core.Curves
             Vector3d negT1 = -t1;
 
             int segCount = Math.Max(64, 8 * deg);
-            Point3d[] samples = SampleCurveUniformly(crvIn, segCount);
+            Point3d[] samples = SampleCurveUniformly(sampleSource, segCount);
             if (samples == null || samples.Length < 7)
                 return null;
 
@@ -1210,9 +1456,11 @@ namespace CADacombs.Core.Curves
                 if (sol == null)
                     return null;
 
-                // Prevent C2 / C_{d-2} tangential acceleration from folding backward behind P0 / Pd
-                double beta0 = Math.Max(-1.5 * a0, Math.Min(4.0 * a0, sol[0]));
-                double beta1 = Math.Max(-1.5 * a1, Math.Min(4.0 * a1, sol[1]));
+                // Prevent C2 / C_{d-2} tangential acceleration from folding backward behind P0 / Pd while allowing S-curve reach
+                double maxBeta0 = Math.Max(4.0 * a0, 0.85 * arcLen - 2.0 * a0);
+                double maxBeta1 = Math.Max(4.0 * a1, 0.85 * arcLen - 2.0 * a1);
+                double beta0 = Math.Max(-1.6 * a0, Math.Min(maxBeta0, sol[0]));
+                double beta1 = Math.Max(-1.6 * a1, Math.Min(maxBeta1, sol[1]));
                 bool betaClamped = (Math.Abs(beta0 - sol[0]) > 1e-12) || (Math.Abs(beta1 - sol[1]) > 1e-12);
 
                 var cOut = new Point3d[deg + 1];
@@ -1412,11 +1660,14 @@ namespace CADacombs.Core.Curves
             double aArc = Math.Max(minHandle, arcLen / deg);
             double aChord = Math.Max(minHandle, chordDist / deg);
 
+            double[] uSCurve = BuildBernsteinStepParams(samples, p0, pd, uChord, deg, 3, binom);
             var seeds = new (double A0, double A1, double[] InitU)[]
             {
                 (a0Param, a1Param, uUnif),
                 (aArc, aArc, uChord),
-                (aChord, aChord, uChord)
+                (aChord, aChord, uChord),
+                (Math.Max(minHandle, 0.40 * aArc), Math.Max(minHandle, 0.40 * aArc), uSCurve),
+                (Math.Max(minHandle, 0.18 * aArc), Math.Max(minHandle, 0.18 * aArc), uSCurve)
             };
 
             Point3d[] bestCvs = null;
@@ -1528,7 +1779,7 @@ namespace CADacombs.Core.Curves
                 return null;
             }
 
-            if (!Curve.GetDistancesBetweenCurves(crvIn, g2Curve, distTol, out double exactDev, out _, out _, out _, out _, out _))
+            if (!Curve.GetDistancesBetweenCurves(sampleSource, g2Curve, distTol, out double exactDev, out _, out _, out _, out _, out _))
             {
                 g2Curve.Dispose();
                 return null;
@@ -1536,6 +1787,458 @@ namespace CADacombs.Core.Curves
 
             minDev = exactDev;
             return g2Curve;
+        }
+
+        /// <summary>
+        /// Fits a single-span non-rational Bezier of degree >= 7 that preserves exact 3D G3 continuity
+        /// (position, unit tangent, curvature vector, and orthogonal 3rd arc-length derivative J_perp)
+        /// from crvIn at both endpoints while minimizing deviation against shapeRef (or crvIn).
+        /// </summary>
+        private static NurbsCurve TryG3BezierFit(
+            Curve crvIn,
+            Curve shapeRef,
+            int deg,
+            double distTol,
+            double activeDevTol,
+            double docAngRad,
+            double docRelTol,
+            out double minDev,
+            bool allowEarlyReject = true)
+        {
+            minDev = double.MaxValue;
+            if (crvIn == null || deg < 7)
+                return null;
+
+            Curve sampleSource = (shapeRef != null && shapeRef.IsValid) ? shapeRef : crvIn;
+
+            if (!TryExtractIntrinsicG3(crvIn, false, false, out Point3d p0, out Vector3d t0, out Vector3d k0, out Vector3d j0p) ||
+                !TryExtractIntrinsicG3(crvIn, true, true, out Point3d pd, out Vector3d t1Bwd, out Vector3d k1Bwd, out Vector3d j1pBwd))
+            {
+                return null;
+            }
+
+            double chordDist = p0.DistanceTo(pd);
+            if (chordDist < RhinoMath.ZeroTolerance)
+                return null;
+
+            int segCount = Math.Max(64, 8 * deg);
+            Point3d[] samples = SampleCurveUniformly(sampleSource, segCount);
+            if (samples == null || samples.Length < 9)
+                return null;
+
+            int nPts = samples.Length;
+            int nInner = nPts - 2;
+            var uChord = new double[nInner];
+            var uUnif = new double[nInner];
+            var cumLen = new double[nPts];
+
+            double arcLen = 0.0;
+            for (int i = 1; i < nPts; i++)
+            {
+                arcLen += samples[i - 1].DistanceTo(samples[i]);
+                cumLen[i] = arcLen;
+            }
+            if (arcLen <= RhinoMath.ZeroTolerance)
+                return null;
+
+            for (int k = 1; k <= nInner; k++)
+            {
+                uChord[k - 1] = cumLen[k] / arcLen;
+                uUnif[k - 1] = k / (double)(nPts - 1);
+            }
+
+            var polySegV = new Vector3d[nPts - 1];
+            var polySegInvLen2 = new double[nPts - 1];
+            for (int i = 0; i < nPts - 1; i++)
+            {
+                Vector3d v = samples[i + 1] - samples[i];
+                polySegV[i] = v;
+                double l2 = v.SquareLength;
+                polySegInvLen2[i] = l2 > 1e-24 ? 1.0 / l2 : 0.0;
+            }
+
+            double[] binom = BuildBinomialCoefficients(deg);
+            double c2Scale = deg / (double)(deg - 1);
+            double c3KScale = 3.0 * deg / (deg - 1.0);
+            double c3JScale = (deg * (double)deg) / ((deg - 1.0) * (deg - 2.0));
+            double vBetaKScale = 3.0 * deg / (deg - 2.0);
+
+            int nInt = deg - 7;
+            int nVars = 4 + 3 * nInt; // [beta0, eta0, beta1, eta1, C_4 .. C_{d-4}]
+
+            const int coarseN = 33;
+            var coarseGrid = new Point3d[coarseN];
+            var basisRow = new double[deg + 1];
+
+            Point3d[] SolveG3LinearDofs(double a0, double a1, double[] uVec)
+            {
+                var cBase = new Point3d[deg + 1];
+                cBase[0] = p0;
+                cBase[1] = p0 + (a0 * t0);
+                cBase[2] = p0 + ((2.0 * a0) * t0) + ((c2Scale * a0 * a0) * k0);
+                cBase[3] = p0 + ((3.0 * a0) * t0) + ((c3KScale * a0 * a0) * k0) + ((c3JScale * a0 * a0 * a0) * j0p);
+
+                cBase[deg] = pd;
+                cBase[deg - 1] = pd + (a1 * t1Bwd);
+                cBase[deg - 2] = pd + ((2.0 * a1) * t1Bwd) + ((c2Scale * a1 * a1) * k1Bwd);
+                cBase[deg - 3] = pd + ((3.0 * a1) * t1Bwd) + ((c3KScale * a1 * a1) * k1Bwd) + ((c3JScale * a1 * a1 * a1) * j1pBwd);
+
+                Vector3d vBeta0_3 = (3.0 * t0) + ((vBetaKScale * a0) * k0);
+                Vector3d vBeta1_d3 = (3.0 * t1Bwd) + ((vBetaKScale * a1) * k1Bwd);
+
+                var ata = new double[nVars, nVars];
+                var atb = new double[nVars];
+                var colVecs = new Vector3d[4];
+
+                for (int k = 0; k < nInner; k++)
+                {
+                    FillBernsteinRow(deg, binom, uVec[k], basisRow);
+
+                    double fx = basisRow[0] * cBase[0].X + basisRow[1] * cBase[1].X + basisRow[2] * cBase[2].X + basisRow[3] * cBase[3].X +
+                                basisRow[deg - 3] * cBase[deg - 3].X + basisRow[deg - 2] * cBase[deg - 2].X + basisRow[deg - 1] * cBase[deg - 1].X + basisRow[deg] * cBase[deg].X;
+                    double fy = basisRow[0] * cBase[0].Y + basisRow[1] * cBase[1].Y + basisRow[2] * cBase[2].Y + basisRow[3] * cBase[3].Y +
+                                basisRow[deg - 3] * cBase[deg - 3].Y + basisRow[deg - 2] * cBase[deg - 2].Y + basisRow[deg - 1] * cBase[deg - 1].Y + basisRow[deg] * cBase[deg].Y;
+                    double fz = basisRow[0] * cBase[0].Z + basisRow[1] * cBase[1].Z + basisRow[2] * cBase[2].Z + basisRow[3] * cBase[3].Z +
+                                basisRow[deg - 3] * cBase[deg - 3].Z + basisRow[deg - 2] * cBase[deg - 2].Z + basisRow[deg - 1] * cBase[deg - 1].Z + basisRow[deg] * cBase[deg].Z;
+
+                    Point3d qk = samples[k + 1];
+                    Vector3d r = new Vector3d(qk.X - fx, qk.Y - fy, qk.Z - fz);
+
+                    double b2 = basisRow[2];
+                    double b3 = basisRow[3];
+                    double bd3 = basisRow[deg - 3];
+                    double bd2 = basisRow[deg - 2];
+
+                    colVecs[0] = (b2 * t0) + (b3 * vBeta0_3);
+                    colVecs[1] = b3 * t0;
+                    colVecs[2] = (bd2 * t1Bwd) + (bd3 * vBeta1_d3);
+                    colVecs[3] = bd3 * t1Bwd;
+
+                    for (int cA = 0; cA < 4; cA++)
+                    {
+                        atb[cA] += colVecs[cA] * r;
+                        for (int cB = cA; cB < 4; cB++)
+                            ata[cA, cB] += colVecs[cA] * colVecs[cB];
+                    }
+
+                    for (int j = 0; j < nInt; j++)
+                    {
+                        double bj = basisRow[4 + j];
+                        int baseCol = 4 + 3 * j;
+
+                        for (int cA = 0; cA < 4; cA++)
+                        {
+                            ata[cA, baseCol] += colVecs[cA].X * bj;
+                            ata[cA, baseCol + 1] += colVecs[cA].Y * bj;
+                            ata[cA, baseCol + 2] += colVecs[cA].Z * bj;
+                        }
+
+                        atb[baseCol] += bj * r.X;
+                        atb[baseCol + 1] += bj * r.Y;
+                        atb[baseCol + 2] += bj * r.Z;
+
+                        for (int j2 = j; j2 < nInt; j2++)
+                        {
+                            double bjBj2 = bj * basisRow[4 + j2];
+                            int col2 = 4 + 3 * j2;
+                            ata[baseCol, col2] += bjBj2;
+                            ata[baseCol + 1, col2 + 1] += bjBj2;
+                            ata[baseCol + 2, col2 + 2] += bjBj2;
+                        }
+                    }
+                }
+
+                double trace = 0.0;
+                for (int i = 0; i < nVars; i++)
+                {
+                    trace += ata[i, i];
+                    for (int j = i + 1; j < nVars; j++)
+                        ata[j, i] = ata[i, j];
+                }
+
+                double reg = 1e-12 * (trace / nVars) + 1e-18;
+                for (int i = 0; i < nVars; i++)
+                    ata[i, i] += reg;
+
+                double[] sol = SolveDenseLinearSystem(ata, atb, nVars);
+                if (sol == null)
+                    return null;
+
+                double maxBeta0 = Math.Max(5.0 * a0, 0.85 * arcLen - 2.0 * a0);
+                double maxBeta1 = Math.Max(5.0 * a1, 0.85 * arcLen - 2.0 * a1);
+                double beta0 = Math.Max(-1.75 * a0, Math.Min(maxBeta0, sol[0]));
+                double beta1 = Math.Max(-1.75 * a1, Math.Min(maxBeta1, sol[2]));
+
+                double minEta0 = 0.25 * a0 - 3.0 * a0 - 3.0 * beta0;
+                double maxEta0 = Math.Max(6.0 * a0, 1.15 * arcLen - 3.0 * a0 - 3.0 * beta0);
+                double eta0 = Math.Max(minEta0, Math.Min(maxEta0, sol[1]));
+
+                double minEta1 = 0.25 * a1 - 3.0 * a1 - 3.0 * beta1;
+                double maxEta1 = Math.Max(6.0 * a1, 1.15 * arcLen - 3.0 * a1 - 3.0 * beta1);
+                double eta1 = Math.Max(minEta1, Math.Min(maxEta1, sol[3]));
+
+                var cOut = new Point3d[deg + 1];
+                cOut[0] = cBase[0];
+                cOut[1] = cBase[1];
+                cOut[2] = cBase[2] + (beta0 * t0);
+                cOut[3] = cBase[3] + (beta0 * vBeta0_3) + (eta0 * t0);
+
+                cOut[deg] = cBase[deg];
+                cOut[deg - 1] = cBase[deg - 1];
+                cOut[deg - 2] = cBase[deg - 2] + (beta1 * t1Bwd);
+                cOut[deg - 3] = cBase[deg - 3] + (beta1 * vBeta1_d3) + (eta1 * t1Bwd);
+
+                for (int j = 0; j < nInt; j++)
+                {
+                    int idx = 4 + 3 * j;
+                    cOut[4 + j] = new Point3d(sol[idx], sol[idx + 1], sol[idx + 2]);
+                }
+
+                return cOut;
+            }
+
+            (double FwdLowerBound, double BiDev) ProjectAndMeasureG3(Point3d[] ctrlPts, double[] uOut)
+            {
+                if (ctrlPts == null)
+                    return (double.MaxValue, double.MaxValue);
+
+                var d1Cvs = new Vector3d[deg];
+                for (int i = 0; i < deg; i++)
+                    d1Cvs[i] = deg * (ctrlPts[i + 1] - ctrlPts[i]);
+
+                var d2Cvs = new Vector3d[deg - 1];
+                for (int i = 0; i < deg - 1; i++)
+                    d2Cvs[i] = (deg - 1) * (d1Cvs[i + 1] - d1Cvs[i]);
+
+                for (int g = 0; g < coarseN; g++)
+                    coarseGrid[g] = EvalBezierPoint(ctrlPts, deg, binom, g / (double)(coarseN - 1));
+
+                double fwdMaxSq = 0.0;
+                for (int k = 0; k < nInner; k++)
+                {
+                    Point3d q = samples[k + 1];
+                    int bestIdx = 0;
+                    double bestSq = double.MaxValue;
+                    for (int g = 0; g < coarseN; g++)
+                    {
+                        double dx = coarseGrid[g].X - q.X;
+                        double dy = coarseGrid[g].Y - q.Y;
+                        double dz = coarseGrid[g].Z - q.Z;
+                        double d2 = dx * dx + dy * dy + dz * dz;
+                        if (d2 < bestSq)
+                        {
+                            bestSq = d2;
+                            bestIdx = g;
+                        }
+                    }
+
+                    double u = bestIdx / (double)(coarseN - 1);
+                    for (int step = 0; step < 3; step++)
+                    {
+                        Point3d bu = EvalBezierPoint(ctrlPts, deg, binom, u);
+                        Vector3d diff = bu - q;
+                        double curSq = diff.SquareLength;
+                        if (curSq < bestSq) bestSq = curSq;
+
+                        Vector3d dBu = EvalBezierVector(d1Cvs, deg - 1, u);
+                        Vector3d d2Bu = EvalBezierVector(d2Cvs, deg - 2, u);
+                        double f1 = diff * dBu;
+                        double f2 = (dBu * dBu) + (diff * d2Bu);
+                        if (f2 <= 1e-16) break;
+
+                        double uNext = u - (f1 / f2);
+                        if (uNext < 0.0) uNext = 0.0;
+                        else if (uNext > 1.0) uNext = 1.0;
+
+                        if (Math.Abs(uNext - u) <= 1e-9)
+                        {
+                            u = uNext;
+                            break;
+                        }
+
+                        Point3d bNext = EvalBezierPoint(ctrlPts, deg, binom, uNext);
+                        double nextSq = (bNext - q).SquareLength;
+                        if (nextSq <= curSq)
+                        {
+                            u = uNext;
+                            if (nextSq < bestSq) bestSq = nextSq;
+                        }
+                        else
+                        {
+                            double uHalf = 0.5 * (u + uNext);
+                            Point3d bHalf = EvalBezierPoint(ctrlPts, deg, binom, uHalf);
+                            double halfSq = (bHalf - q).SquareLength;
+                            if (halfSq < bestSq)
+                            {
+                                u = uHalf;
+                                bestSq = halfSq;
+                            }
+                            break;
+                        }
+                    }
+
+                    if (uOut != null) uOut[k] = u;
+                    if (bestSq > fwdMaxSq) fwdMaxSq = bestSq;
+                }
+
+                double revMaxSq = 0.0;
+                const int revSteps = 32;
+                for (int r = 1; r < revSteps; r++)
+                {
+                    Point3d pr = coarseGrid[r];
+                    double minSegDistSq = double.MaxValue;
+                    for (int s = 0; s < nPts - 1; s++)
+                    {
+                        Vector3d diff = pr - samples[s];
+                        double invL2 = polySegInvLen2[s];
+                        double proj = invL2 > 0.0 ? (diff * polySegV[s]) * invL2 : 0.0;
+                        if (proj < 0.0) proj = 0.0;
+                        else if (proj > 1.0) proj = 1.0;
+
+                        double dx = diff.X - proj * polySegV[s].X;
+                        double dy = diff.Y - proj * polySegV[s].Y;
+                        double dz = diff.Z - proj * polySegV[s].Z;
+                        double dSq = dx * dx + dy * dy + dz * dz;
+                        if (dSq < minSegDistSq) minSegDistSq = dSq;
+                    }
+                    if (minSegDistSq > revMaxSq) revMaxSq = minSegDistSq;
+                }
+
+                double fwdMax = Math.Sqrt(fwdMaxSq);
+                double biMax = revMaxSq > fwdMaxSq ? Math.Sqrt(revMaxSq) : fwdMax;
+                return (fwdMax, biMax);
+            }
+
+            Interval dom = crvIn.Domain;
+            Vector3d[] derS = crvIn.DerivativeAt(dom.T0, 1, CurveEvaluationSide.Above);
+            Vector3d[] derE = crvIn.DerivativeAt(dom.T1, 1, CurveEvaluationSide.Below);
+            double vStart = (derS != null && derS.Length > 1 && !derS[1].IsTiny()) ? derS[1].Length : arcLen;
+            double vEnd = (derE != null && derE.Length > 1 && !derE[1].IsTiny()) ? derE[1].Length : arcLen;
+
+            double minHandle = Math.Max(1e-5 * chordDist, RhinoMath.ZeroTolerance);
+            double maxHandle = 3.0 * arcLen / deg;
+            double a0Param = Math.Max(0.01 * chordDist / deg, Math.Min(maxHandle, vStart * dom.Length / deg));
+            double a1Param = Math.Max(0.01 * chordDist / deg, Math.Min(maxHandle, vEnd * dom.Length / deg));
+            double aArc = Math.Max(minHandle, arcLen / deg);
+            double aChord = Math.Max(minHandle, chordDist / deg);
+
+            double[] uSCurve = BuildBernsteinStepParams(samples, p0, pd, uChord, deg, 4, binom);
+            var seeds = new (double A0, double A1, double[] InitU)[]
+            {
+                (a0Param, a1Param, uUnif),
+                (aArc, aArc, uChord),
+                (aChord, aChord, uChord),
+                (Math.Max(minHandle, 0.45 * aArc), Math.Max(minHandle, 0.45 * aArc), uSCurve),
+                (Math.Max(minHandle, 0.20 * aArc), Math.Max(minHandle, 0.20 * aArc), uSCurve),
+                (Math.Max(minHandle, 0.08 * aArc), Math.Max(minHandle, 0.08 * aArc), uSCurve)
+            };
+
+            Point3d[] bestCvs = null;
+            double bestFwdLb = double.MaxValue;
+            double bestBiDev = double.MaxValue;
+            double bestA0 = aArc, bestA1 = aArc;
+            var bestU = new double[nInner];
+            var workU = new double[nInner];
+
+            for (int s = 0; s < seeds.Length; s++)
+            {
+                Array.Copy(seeds[s].InitU, workU, nInner);
+                Point3d[] candCvs = null;
+                (double FwdLowerBound, double BiDev) metrics = (double.MaxValue, double.MaxValue);
+
+                for (int it = 0; it < 3; it++)
+                {
+                    candCvs = SolveG3LinearDofs(seeds[s].A0, seeds[s].A1, workU);
+                    if (candCvs == null) break;
+                    metrics = ProjectAndMeasureG3(candCvs, workU);
+                }
+
+                if (candCvs != null && metrics.BiDev < bestBiDev)
+                {
+                    bestCvs = candCvs;
+                    bestFwdLb = metrics.FwdLowerBound;
+                    bestBiDev = metrics.BiDev;
+                    bestA0 = seeds[s].A0;
+                    bestA1 = seeds[s].A1;
+                    Array.Copy(workU, bestU, nInner);
+                }
+            }
+
+            if (bestCvs == null)
+                return null;
+
+            int[] dA0 = { 1, -1, 1, -1, 0, 0, 1, -1 };
+            int[] dA1 = { 1, -1, 0, 0, 1, -1, -1, 1 };
+            double stepA = 0.15 * Math.Max(bestA0, bestA1);
+
+            for (int iter = 0; iter < 16; iter++)
+            {
+                bool improved = false;
+                for (int d = 0; d < 8; d++)
+                {
+                    double na0 = bestA0 + dA0[d] * stepA;
+                    double na1 = bestA1 + dA1[d] * stepA;
+                    if (na0 <= minHandle || na1 <= minHandle || na0 > maxHandle * 2.0 || na1 > maxHandle * 2.0)
+                        continue;
+
+                    Point3d[] candCvs = SolveG3LinearDofs(na0, na1, bestU);
+                    if (candCvs == null) continue;
+
+                    var m = ProjectAndMeasureG3(candCvs, workU);
+                    if (m.BiDev < bestBiDev - 1e-10)
+                    {
+                        bestCvs = candCvs;
+                        bestFwdLb = m.FwdLowerBound;
+                        bestBiDev = m.BiDev;
+                        bestA0 = na0;
+                        bestA1 = na1;
+                        Array.Copy(workU, bestU, nInner);
+                        improved = true;
+                        break;
+                    }
+                }
+
+                if (!improved)
+                {
+                    stepA *= 0.5;
+                    if (stepA < 1e-5 * chordDist)
+                        break;
+                }
+            }
+
+            if (allowEarlyReject && activeDevTol < double.MaxValue)
+            {
+                double rejectCutoff = Math.Max(activeDevTol * 1.35, activeDevTol + 10.0 * distTol);
+                if (bestFwdLb > rejectCutoff)
+                {
+                    minDev = bestFwdLb;
+                    return null;
+                }
+            }
+
+            NurbsCurve g3Curve = NurbsCurve.Create(false, deg, bestCvs);
+            if (g3Curve == null || !g3Curve.IsValid || g3Curve.SpanCount != 1)
+            {
+                g3Curve?.Dispose();
+                return null;
+            }
+
+            double angTol = Math.Max(0.1 * docAngRad, 1e-6);
+            double curvTol = Math.Max(0.1 * docRelTol, 1e-6);
+            if (!VerifyEndG3Continuity(crvIn, g3Curve, angTol, curvTol))
+            {
+                g3Curve.Dispose();
+                return null;
+            }
+
+            if (!Curve.GetDistancesBetweenCurves(sampleSource, g3Curve, distTol, out double exactDev, out _, out _, out _, out _, out _))
+            {
+                g3Curve.Dispose();
+                return null;
+            }
+
+            minDev = exactDev;
+            return g3Curve;
         }
 
         private static double[] BuildBinomialCoefficients(int deg)
@@ -1709,10 +2412,19 @@ namespace CADacombs.Core.Curves
         private static bool CurvatureMatches(Vector3d kIn, Vector3d kOut, double relTol)
         {
             double maxLen = Math.Max(kIn.Length, kOut.Length);
-            if (maxLen <= RhinoMath.ZeroTolerance)
+            if (maxLen <= 1e-7)
                 return true;
 
             return (kIn - kOut).Length / maxLen <= relTol;
+        }
+
+        private static bool JerkMatches(Vector3d jIn, Vector3d jOut, double relTol)
+        {
+            double maxLen = Math.Max(jIn.Length, jOut.Length);
+            if (maxLen <= 1e-6)
+                return true;
+
+            return (jIn - jOut).Length / maxLen <= Math.Max(relTol * 5.0, 1e-3);
         }
     }
 }

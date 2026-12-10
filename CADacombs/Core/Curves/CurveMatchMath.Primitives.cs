@@ -281,8 +281,8 @@ namespace CADacombs.Core.Curves
             double effAngleTolDeg = RhinoMath.ToDegrees(effAngleTolRad);
             double effCurvTolPct = Math.Max(curvTolPct, RhinoMath.SqrtEpsilon);
 
-            if (continuity == 2 && !curvRef.IsTiny())
-                return (null, "Result cannot be created: an analytical line cannot achieve Curvature (G2) continuity with a curved target.");
+            if (continuity >= 2 && !curvRef.IsTiny())
+                return (null, "Result cannot be created: an analytical line cannot achieve G2/G3 continuity with a curved target.");
 
             BoundingBox refBounds = GetReferenceBounds(origCrv, crvRef);
             var candidates = new List<(Curve Crv, string Desc)>();
@@ -297,7 +297,7 @@ namespace CADacombs.Core.Curves
                     candOut.Unitize();
                     if (Vector3d.VectorAngle(candOut, tRefInto) > effAngleTolRad) { lc.Dispose(); return; }
                 }
-                if (continuity == 2 && !AreCurvesAtContinuity(lc, modT1, crvRef, refT1, 2, effPosTol, effAngleTolDeg, effCurvTolPct))
+                if (continuity >= 2 && !AreCurvesAtContinuity(lc, modT1, crvRef, refT1, continuity, effPosTol, effAngleTolDeg, effCurvTolPct))
                 {
                     lc.Dispose();
                     return;
@@ -361,8 +361,8 @@ namespace CADacombs.Core.Curves
             double effAngleTolDeg = RhinoMath.ToDegrees(effAngleTolRad);
             double effCurvTolPct = Math.Max(curvTolPct, RhinoMath.SqrtEpsilon);
 
-            if (continuity == 2 && curvRef.IsTiny())
-                return (null, "Result cannot be created: an analytical arc cannot achieve Curvature (G2) continuity with a zero-curvature target.");
+            if (continuity >= 2 && curvRef.IsTiny())
+                return (null, "Result cannot be created: an analytical arc cannot achieve G2/G3 continuity with a zero-curvature target.");
 
             BoundingBox refBounds = GetReferenceBounds(origCrv, crvRef);
             var candidates = new List<(Curve Crv, string Desc)>();
@@ -377,7 +377,7 @@ namespace CADacombs.Core.Curves
                     candOut.Unitize();
                     if (Vector3d.VectorAngle(candOut, tRefInto) > effAngleTolRad) { ac.Dispose(); return; }
                 }
-                if (continuity == 2 && !AreCurvesAtContinuity(ac, modT1, crvRef, refT1, 2, effPosTol, effAngleTolDeg, effCurvTolPct))
+                if (continuity >= 2 && !AreCurvesAtContinuity(ac, modT1, crvRef, refT1, continuity, effPosTol, effAngleTolDeg, effCurvTolPct))
                 {
                     ac.Dispose();
                     return;
@@ -414,7 +414,7 @@ namespace CADacombs.Core.Curves
                     TryAddArc(MakeRigidAlignedArcCurve(origArc, modT1, pFix, pWork, tWorkOut, pRef, tRefInto, true),
                               "Analytical Arc: Rigid Move + 3D Roll to G1 (Preserve None)");
                 }
-                else if (continuity == 2 && !curvRef.IsTiny())
+                else if (continuity >= 2 && !curvRef.IsTiny())
                 {
                     Vector3d curvPerp = curvRef - (curvRef * tRefInto) * tRefInto;
                     if (!curvPerp.IsTiny())
@@ -660,8 +660,8 @@ namespace CADacombs.Core.Curves
             int continuity, int preserveOtherEnd,
             double devTol, double posTol, double angleTolDeg, bool debug)
         {
-            if (continuity == 2)
-                return (null, null, "Result cannot be created: an analytical arc and line cannot achieve Curvature (G2) continuity.");
+            if (continuity >= 2)
+                return (null, null, "Result cannot be created: an analytical arc and line cannot achieve G2/G3 continuity.");
 
             GetOrientedEnds(origArcCrv, modT1_Arc, out Point3d pFixArc, out Point3d pWorkArc, out Vector3d tFixArcInto, out Vector3d tWorkArcOut);
             GetOrientedEnds(origLineCrv, modT1_Line, out Point3d pFixLine, out Point3d pWorkLine, out Vector3d tFixLineInto, out Vector3d tWorkLineOut);
@@ -1131,7 +1131,7 @@ namespace CADacombs.Core.Curves
                         MakeRigidAlignedArcCurve(arcB, modT1_B, pFixB, pWorkB, tWorkOutB, ptAvg, -sharedFlow, true),
                         "Analytical Both Arcs G1: Rigid Move + 3D Roll to Shared Tangent (Preserve None)");
                 }
-                else if (continuity == 2)
+                else if (continuity >= 2)
                 {
                     Vector3d vCurvA = crvA.CurvatureAt(modT1_A ? crvA.Domain.T1 : crvA.Domain.T0);
                     Vector3d vCurvB = crvB.CurvatureAt(modT1_B ? crvB.Domain.T1 : crvB.Domain.T0);
@@ -1402,7 +1402,7 @@ namespace CADacombs.Core.Curves
                         coplanarCircles, effPosTol, hasBiArc, qBiArc, flowBiArc, TryAddArcPair);
                 }
             }
-            else if (continuity == 2)
+            else if (continuity >= 2)
             {
                 if (preserveOtherEnd == 1)
                 {
@@ -1855,7 +1855,7 @@ namespace CADacombs.Core.Curves
                     AddPrimTarget(MakeRigidAlignedArcCurve(origArc, modT1_Prim, pFixPrim, pWorkPrim, tWorkPrimOut, ptAvg, sharedFlow, true),
                                   "Hybrid Arc-NURBS: Rigid Move + 3D Roll Arc (Preserve None)");
 
-                    if (continuity == 2)
+                    if (continuity >= 2)
                     {
                         // Length-preserving osculating fallback if NURBS constraints reject matching 1/origArc.Radius
                         Vector3d kArc = primCrv.CurvatureAt(modT1_Prim ? primCrv.Domain.T1 : primCrv.Domain.T0);

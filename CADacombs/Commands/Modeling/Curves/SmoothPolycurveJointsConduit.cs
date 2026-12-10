@@ -10,10 +10,32 @@ namespace CADacombs.Commands.Modeling.Curves
 {
     public class SmoothCrvJointsConduit : DisplayConduit
     {
+        private ContinuityPinMode _jointPinMode = ContinuityPinMode.All;
+
         public List<Curve> PreviewCurves { get; set; } = new List<Curve>();
 
         public bool ShowControlPolygon { get; set; } = true;
-        public bool ShowContinuity { get; set; } = true;
+
+        public ContinuityPinMode JointPinMode
+        {
+            get => _jointPinMode;
+            set => _jointPinMode = value;
+        }
+
+        public bool ShowContinuity
+        {
+            get => _jointPinMode != ContinuityPinMode.Off;
+            set => _jointPinMode = value
+                ? (_jointPinMode == ContinuityPinMode.Off ? ContinuityPinMode.All : _jointPinMode)
+                : ContinuityPinMode.Off;
+        }
+
+        public int TargetContinuityLevel { get; set; } = 2;
+        public double MinKinkAngleDeg { get; set; } = 5.0;
+
+        public bool ShowMaxDevCallout { get; set; } = true;
+        public MaxDevCalloutInfo MaxDevCallout { get; set; } = MaxDevCalloutInfo.None;
+        public string MaxDevCalloutText { get; set; } = string.Empty;
 
         public bool HighlightLines { get; set; } = CurvePreviewPalette.ShowLines;
         public bool HighlightPolylines { get; set; } = CurvePreviewPalette.ShowPolylines;
@@ -37,12 +59,7 @@ namespace CADacombs.Commands.Modeling.Curves
         protected override void CalculateBoundingBox(CalculateBoundingBoxEventArgs e)
         {
             base.CalculateBoundingBox(e);
-            if (PreviewCurves == null) return;
-
-            foreach (var crv in PreviewCurves)
-            {
-                if (crv != null) e.IncludeBoundingBox(crv.GetBoundingBox(false));
-            }
+            CurvePreviewOverlayHelper.IncludeOverlayBoundingBox(e, PreviewCurves, ShowMaxDevCallout, MaxDevCallout);
         }
 
         protected override void PostDrawObjects(DrawEventArgs e)
@@ -56,23 +73,27 @@ namespace CADacombs.Commands.Modeling.Curves
                 _g1AngleTolDeg = RhinoDoc.ActiveDoc.ModelAngleToleranceDegrees;
             }
 
-            var previewDots = new List<(Point3d Pt, string Label, Color Color)>();
-
             foreach (var previewCurve in PreviewCurves)
             {
                 if (previewCurve == null) continue;
-
                 DrawCurveRecursive(e, previewCurve);
+            }
 
-                if (ShowContinuity)
+            if (_jointPinMode != ContinuityPinMode.Off)
+            {
+                var previewDots = CurvePreviewOverlayHelper.CollectContinuityPins(
+                    PreviewCurves, _jointPinMode, TargetContinuityLevel, MinKinkAngleDeg,
+                    _distTol, _g1AngleTolDeg, _g2PlusAngleTolDeg, _vectMagTolPct);
+
+                foreach (var dot in previewDots)
                 {
-                    EvaluateCurve(previewCurve, previewDots);
+                    e.Display.DrawDot(dot.Pt, dot.Label, dot.Color, Color.Black);
                 }
             }
 
-            foreach (var dot in previewDots)
+            if (ShowMaxDevCallout && MaxDevCallout.IsValid)
             {
-                e.Display.DrawDot(dot.Pt, dot.Label, dot.Color, Color.Black);
+                CurvePreviewOverlayHelper.DrawMaxDevCallout(e, MaxDevCallout, MaxDevCalloutText);
             }
         }
 
@@ -93,174 +114,28 @@ namespace CADacombs.Commands.Modeling.Curves
             }
         }
 
-        private void EvaluateCurve(Curve crv, List<(Point3d, string, Color)> outDots)
-        {
-            if (crv is PolylineCurve plc)
-            {
-                for (int i = 1; i < plc.PointCount - 1; i++)
-                    AddDotRecord(outDots, plc.Point(i), "G0");
-
-                if (plc.IsClosed && plc.PointCount >= 3)
-                {
-                    using (var lastLine = new LineCurve(plc.Point(plc.PointCount - 2), plc.Point(plc.PointCount - 1)))
-                    using (var firstLine = new LineCurve(plc.Point(0), plc.Point(1)))
-                    {
-                        ProcessJoin(lastLine, lastLine.Domain.T1, firstLine, firstLine.Domain.T0, outDots);
-                    }
-                }
-                return;
-            }
-
-            if (crv is PolyCurve pc)
-            {
-                int count = pc.SegmentCount;
-                for (int i = 1; i < count; i++)
-                {
-                    Curve segB = pc.SegmentCurve(i - 1);
-                    Curve segA = pc.SegmentCurve(i);
-                    ProcessJoin(segB, segB.Domain.T1, segA, segA.Domain.T0, outDots);
-                }
-
-                if (pc.IsClosed && count >= 2)
-                {
-                    Curve lastSeg = pc.SegmentCurve(count - 1);
-                    Curve firstSeg = pc.SegmentCurve(0);
-                    ProcessJoin(lastSeg, lastSeg.Domain.T1, firstSeg, firstSeg.Domain.T0, outDots);
-                }
-                else if (pc.IsClosed && count == 1)
-                {
-                    Curve onlySeg = pc.SegmentCurve(0);
-                    ProcessJoin(onlySeg, onlySeg.Domain.T1, onlySeg, onlySeg.Domain.T0, outDots);
-                }
-
-                for (int i = 0; i < count; i++)
-                {
-                    Curve seg = pc.SegmentCurve(i);
-                    if (seg is PolylineCurve subPlc)
-                    {
-                        for (int j = 1; j < subPlc.PointCount - 1; j++)
-                            AddDotRecord(outDots, subPlc.Point(j), "G0");
-                    }
-                    else
-                    {
-                        EvaluateInnerKnots(seg, outDots);
-                    }
-                }
-                return;
-            }
-
-            EvaluateInnerKnots(crv, outDots);
-
-            if (crv.IsClosed)
-            {
-                ProcessJoin(crv, crv.Domain.Max, crv, crv.Domain.Min, outDots);
-            }
-        }
-
-        private void EvaluateInnerKnots(Curve crv, List<(Point3d, string, Color)> outDots)
-        {
-            if (crv == null || crv is PolylineCurve || crv is LineCurve || crv is ArcCurve) return;
-
-            NurbsCurve nc = crv as NurbsCurve ?? crv.ToNurbsCurve();
-            if (nc == null) return;
-            bool ownsNc = !ReferenceEquals(nc, crv);
-
-            try
-            {
-                double[] spans = nc.SpanVector();
-                if (spans == null || spans.Length <= 2) return;
-
-                for (int i = 1; i < spans.Length - 1; i++)
-                {
-                    ProcessJoin(nc, spans[i], nc, spans[i], outDots);
-                }
-            }
-            finally
-            {
-                if (ownsNc) nc.Dispose();
-            }
-        }
-
-        private void ProcessJoin(Curve cB, double tB, Curve cA, double tA, List<(Point3d, string, Color)> outDots)
-        {
-            if (cB == null || cA == null) return;
-
-            NurbsCurve ncB = cB as NurbsCurve ?? cB.ToNurbsCurve();
-            NurbsCurve ncA = cA as NurbsCurve ?? cA.ToNurbsCurve();
-            bool ownsB = ncB != null && !ReferenceEquals(ncB, cB);
-            bool ownsA = ncA != null && !ReferenceEquals(ncA, cA);
-
-            try
-            {
-                if (ncB == null || ncA == null) return;
-
-                bool isGInf = ContinuityUtils.IsGInfinity(
-                    ncA, tA, CurveEvaluationSide.Above,
-                    ncB, tB, CurveEvaluationSide.Below,
-                    _g1AngleTolDeg);
-
-                var vB = ContinuityUtils.GetContinuityVectorsAt(ncB, tB, CurveEvaluationSide.Below);
-                var vA = ContinuityUtils.GetContinuityVectorsAt(ncA, tA, CurveEvaluationSide.Above);
-
-                if (isGInf)
-                {
-                    AddDotRecord(outDots, vA.Pt, "G∞");
-                    return;
-                }
-
-                int? gLevel = ContinuityUtils.GetContinuityLevel(
-                    vB, vA, _distTol, _g1AngleTolDeg, _g2PlusAngleTolDeg, _vectMagTolPct);
-                AddDotRecord(outDots, vA.Pt, ContinuityUtils.FormatContinuityString(gLevel));
-            }
-            finally
-            {
-                if (ownsB) ncB.Dispose();
-                if (ownsA) ncA.Dispose();
-            }
-        }
-
-        private void AddDotRecord(List<(Point3d, string, Color)> outDots, Point3d pt, string label)
-        {
-            Color color = Color.Gray;
-            if (label == "Gap") color = Color.DarkRed;
-            else if (label == "G0") color = Color.Red;
-            else if (label == "G1") color = Color.Gold;
-            else if (label == "G2") color = Color.YellowGreen;
-            else if (label == "G3+") color = Color.LimeGreen;
-            else if (label == "G∞") color = Color.Cyan;
-
-            outDots.Add((pt, label, color));
-        }
-
         private void DrawSingleSegment(DrawEventArgs e, Curve seg)
         {
             if (seg == null) return;
 
-            // Categories match CurveStats 1-to-1: Line, Polyline, Arc, Bezier (single-span non-rational NURBS), NURBS.
             if (seg is LineCurve)
             {
                 if (HighlightLines)
-                {
                     e.Display.DrawCurve(seg, LineColor, PreviewThickness);
-                }
                 return;
             }
 
             if (seg is PolylineCurve)
             {
                 if (HighlightPolylines)
-                {
                     e.Display.DrawCurve(seg, PolylineColor, PreviewThickness);
-                }
                 return;
             }
 
             if (seg is ArcCurve)
             {
                 if (HighlightArcs)
-                {
                     e.Display.DrawCurve(seg, ArcColor, PreviewThickness);
-                }
                 return;
             }
 

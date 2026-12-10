@@ -123,20 +123,26 @@ namespace CADacombs.Core.Curves
             if (crvToMod.IsClosed || crvRef.IsClosed)
                 return (null, "Result cannot be created because closed curves are not supported.");
 
-            if (IsCompoundCurve(crvToMod) || IsCompoundCurve(crvRef))
-            {
-                return MatchCompoundOneCurve(
+            bool lockPlanar = PlanarityLockUtils.TryGetSharedStrictPlane(crvToMod, crvRef, out Plane sharedPlane);
+
+            var res = (IsCompoundCurve(crvToMod) || IsCompoundCurve(crvRef))
+                ? MatchCompoundOneCurve(
+                    crvToMod, crvRef, modT1, refT1, continuity, preserveOtherEnd,
+                    lineMode, arcMode, nurbsMode, incrAsNeeded, devTol,
+                    preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
+                    posTol, angleTolDeg, curvTolPct, debug)
+                : MatchSingleSegmentOneCurve(
                     crvToMod, crvRef, modT1, refT1, continuity, preserveOtherEnd,
                     lineMode, arcMode, nurbsMode, incrAsNeeded, devTol,
                     preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
                     posTol, angleTolDeg, curvTolPct, debug);
+
+            if (lockPlanar && res.Result != null)
+            {
+                res = (PlanarityLockUtils.EnforceStrictPlanarity(res.Result, sharedPlane), res.ErrorMsg);
             }
 
-            return MatchSingleSegmentOneCurve(
-                crvToMod, crvRef, modT1, refT1, continuity, preserveOtherEnd,
-                lineMode, arcMode, nurbsMode, incrAsNeeded, devTol,
-                preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
-                posTol, angleTolDeg, curvTolPct, debug);
+            return res;
         }
 
         public static (Curve ResultA, Curve ResultB, string ErrorMsg) MatchBothCurves(
@@ -165,20 +171,28 @@ namespace CADacombs.Core.Curves
             if (crvA.IsClosed || crvB.IsClosed)
                 return (null, null, "Result cannot be created because closed curves are not supported.");
 
-            if (IsCompoundCurve(crvA) || IsCompoundCurve(crvB))
-            {
-                return MatchCompoundBothCurves(
+            bool lockPlanar = PlanarityLockUtils.TryGetSharedStrictPlane(crvA, crvB, out Plane sharedPlane);
+
+            var res = (IsCompoundCurve(crvA) || IsCompoundCurve(crvB))
+                ? MatchCompoundBothCurves(
+                    crvA, crvB, modT1_A, modT1_B, continuity, preserveOtherEnd,
+                    lineMode, arcMode, nurbsMode, incrAsNeeded, devTol,
+                    preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
+                    posTol, angleTolDeg, curvTolPct, debug)
+                : MatchSingleSegmentBothCurves(
                     crvA, crvB, modT1_A, modT1_B, continuity, preserveOtherEnd,
                     lineMode, arcMode, nurbsMode, incrAsNeeded, devTol,
                     preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
                     posTol, angleTolDeg, curvTolPct, debug);
+
+            if (lockPlanar)
+            {
+                Curve pA = res.ResultA != null ? PlanarityLockUtils.EnforceStrictPlanarity(res.ResultA, sharedPlane) : null;
+                Curve pB = res.ResultB != null ? PlanarityLockUtils.EnforceStrictPlanarity(res.ResultB, sharedPlane) : null;
+                res = (pA, pB, res.ErrorMsg);
             }
 
-            return MatchSingleSegmentBothCurves(
-                crvA, crvB, modT1_A, modT1_B, continuity, preserveOtherEnd,
-                lineMode, arcMode, nurbsMode, incrAsNeeded, devTol,
-                preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
-                posTol, angleTolDeg, curvTolPct, debug);
+            return res;
         }
 
         // ==============================================================================
@@ -572,12 +586,27 @@ namespace CADacombs.Core.Curves
         public static bool AreCurvesAtContinuity(Curve cA, bool bT1WorkEndA, Curve cB, bool bT1WorkEndB, int targetContinuity, double posTol, double angleTolDeg, double curvatureMagTolPct)
         {
             double tA = bT1WorkEndA ? cA.Domain.T1 : cA.Domain.T0;
-            double tB = bT1WorkEndB ? cB.Domain.T1 : cB.Domain.T0;
-
             CurveEvaluationSide sideA = bT1WorkEndA ? CurveEvaluationSide.Below : CurveEvaluationSide.Above;
-            CurveEvaluationSide sideB = bT1WorkEndB ? CurveEvaluationSide.Below : CurveEvaluationSide.Above;
-
             var vA = ContinuityUtils.GetContinuityVectorsAt(cA, tA, sideA);
+
+            if (bT1WorkEndA == bT1WorkEndB && targetContinuity >= 3)
+            {
+                using (Curve revB = cB.DuplicateCurve())
+                {
+                    if (revB != null && revB.Reverse())
+                    {
+                        bool revWorkEndB = !bT1WorkEndB;
+                        double tRevB = revWorkEndB ? revB.Domain.T1 : revB.Domain.T0;
+                        CurveEvaluationSide sideRevB = revWorkEndB ? CurveEvaluationSide.Below : CurveEvaluationSide.Above;
+                        var vRevB = ContinuityUtils.GetContinuityVectorsAt(revB, tRevB, sideRevB);
+                        int? revLevel = ContinuityUtils.GetContinuityLevel(vRevB, vA, posTol, angleTolDeg, angleTolDeg, curvatureMagTolPct);
+                        return revLevel.HasValue && revLevel.Value >= targetContinuity;
+                    }
+                }
+            }
+
+            double tB = bT1WorkEndB ? cB.Domain.T1 : cB.Domain.T0;
+            CurveEvaluationSide sideB = bT1WorkEndB ? CurveEvaluationSide.Below : CurveEvaluationSide.Above;
             var vB = ContinuityUtils.GetContinuityVectorsAt(cB, tB, sideB);
 
             if (bT1WorkEndA == bT1WorkEndB)

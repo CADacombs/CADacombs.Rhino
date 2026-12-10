@@ -44,7 +44,7 @@ namespace CADacombs.Core.Curves
         public static int KnotSplitMode { get; set; } = 2;
 
         public static bool SmoothJoints { get; set; } = true;
-        // 0 = G1 only, 1 = G2 w/ G1 fallback, 2 = G2 only
+        // 0 = G1 only, 1 = G2 w/ G1 fallback, 2 = G2 only, 3 = G3 w/ G2, G1 fallback, 4 = G3 only
         public static int SmoothJointsMode { get; set; } = 1;
 
         // 0.2.12-alpha Joint Smoothing Sub-Options
@@ -58,7 +58,7 @@ namespace CADacombs.Core.Curves
         // 0 = Deg, 1 = Span ct, 2 = None
         public static int SmoothIncrAsNeeded { get; set; } = 0;
 
-        // 0 = None, 1 = Position, 2 = Tangency, 3 = Curvature
+        // 0 = None, 1 = Position, 2 = Tangency, 3 = Curvature, 4 = G3
         public static int SmoothPreserveOpenEnds { get; set; } = 2;
 
         public static bool SmoothPreventExtraInflections { get; set; } = true;
@@ -66,11 +66,17 @@ namespace CADacombs.Core.Curves
         public static int SmoothMaxInternalContinuity { get; set; } = 2;
 
         public static bool MergePolylines { get; set; } = true;
+        public static bool AbsorbMicroSegments { get; set; } = true;
         public static bool DeleteInput { get; set; } = true;
         public static bool DuplicateAttributes { get; set; } = true;
 
         public static int PreviewThickness { get; set; } = 5;
         public static int AutoPreviewTimeout { get; set; } = 3;
+
+        // Viewport diagnostic overlay options (0 = All, 1 = Unmet / fallback, 2 = Off)
+        public static int JointPinMode { get; set; } = 0;
+        public static bool ShowMaxDevCallout { get; set; } = true;
+        public static bool ShowControlPolygons { get; set; } = true;
 
         public static double GetDefaultLineTol(RhinoDoc doc = null)
             => CurveConvertUtils.CleanScaledDouble(0.001 * CurveConvertUtils.GetDocAbsTol(doc));
@@ -179,11 +185,15 @@ namespace CADacombs.Core.Curves
             SmoothMaxInternalContinuity = 2;
 
             MergePolylines = true;
+            AbsorbMicroSegments = true;
             DeleteInput = true;
             DuplicateAttributes = true;
 
             PreviewThickness = 5;
             AutoPreviewTimeout = 3;
+            JointPinMode = 0;
+            ShowMaxDevCallout = true;
+            ShowControlPolygons = true;
 
             CurveConvertUtils.CaptureDocumentUnits(active, out UnitSystem curUnits, out double curMpu);
             LastUnitSystem = curUnits;
@@ -241,23 +251,27 @@ namespace CADacombs.Core.Curves
             KnotSplitMode = Math.Max(0, Math.Min(2, settings.GetInteger("SimpCrv_KnotSplitMode", KnotSplitMode)));
 
             SmoothJoints = settings.GetBool("SimpCrv_SmoothJoints", SmoothJoints);
-            SmoothJointsMode = Math.Max(0, Math.Min(2, settings.GetInteger("SimpCrv_SmoothJointsMode", SmoothJointsMode)));
+            SmoothJointsMode = Math.Max(0, Math.Min(4, settings.GetInteger("SimpCrv_SmoothJointsMode", SmoothJointsMode)));
 
             SmoothLineMode = Math.Max(0, Math.Min(2, settings.GetInteger("SimpCrv_SmoothLineMode", SmoothLineMode)));
             SmoothArcMode = Math.Max(0, Math.Min(2, settings.GetInteger("SimpCrv_SmoothArcMode", SmoothArcMode)));
             SmoothNurbsMode = Math.Max(0, Math.Min(2, settings.GetInteger("SimpCrv_SmoothNurbsMode", SmoothNurbsMode)));
             SmoothIncrAsNeeded = Math.Max(0, Math.Min(2, settings.GetInteger("SimpCrv_SmoothIncrAsNeeded", SmoothIncrAsNeeded)));
-            SmoothPreserveOpenEnds = Math.Max(0, Math.Min(3, settings.GetInteger("SimpCrv_SmoothPreserveOpenEnds", SmoothPreserveOpenEnds)));
+            SmoothPreserveOpenEnds = Math.Max(0, Math.Min(4, settings.GetInteger("SimpCrv_SmoothPreserveOpenEnds", SmoothPreserveOpenEnds)));
             SmoothPreventExtraInflections = settings.GetBool("SimpCrv_SmoothPreventExtraInflections", SmoothPreventExtraInflections);
             SmoothPreserveInternalContinuity = settings.GetBool("SimpCrv_SmoothPreserveInternalContinuity", SmoothPreserveInternalContinuity);
             SmoothMaxInternalContinuity = settings.GetInteger("SimpCrv_SmoothMaxInternalContinuity", SmoothMaxInternalContinuity) == 3 ? 3 : 2;
 
             MergePolylines = settings.GetBool("SimpCrv_MergePolylines", MergePolylines);
+            AbsorbMicroSegments = settings.GetBool("SimpCrv_AbsorbMicroSegments", AbsorbMicroSegments);
             DeleteInput = settings.GetBool("SimpCrv_DeleteInput", DeleteInput);
             DuplicateAttributes = settings.GetBool("SimpCrv_DuplicateAttributes", DuplicateAttributes);
 
             PreviewThickness = Math.Max(1, Math.Min(100, settings.GetInteger("SimpCrv_PreviewThickness", PreviewThickness)));
             AutoPreviewTimeout = Math.Max(1, Math.Min(60, settings.GetInteger("SimpCrv_AutoPreviewTimeout", AutoPreviewTimeout)));
+            JointPinMode = Math.Max(0, Math.Min(2, settings.GetInteger("SimpCrv_JointPinMode", JointPinMode)));
+            ShowMaxDevCallout = settings.GetBool("SimpCrv_ShowMaxDevCallout", ShowMaxDevCallout);
+            ShowControlPolygons = settings.GetBool("SimpCrv_ShowControlPolygons", ShowControlPolygons);
 
             int x = settings.GetInteger("SimpCrv_WindowX", -1);
             int y = settings.GetInteger("SimpCrv_WindowY", -1);
@@ -307,11 +321,15 @@ namespace CADacombs.Core.Curves
             settings.SetInteger("SimpCrv_SmoothMaxInternalContinuity", SmoothMaxInternalContinuity);
 
             settings.SetBool("SimpCrv_MergePolylines", MergePolylines);
+            settings.SetBool("SimpCrv_AbsorbMicroSegments", AbsorbMicroSegments);
             settings.SetBool("SimpCrv_DeleteInput", DeleteInput);
             settings.SetBool("SimpCrv_DuplicateAttributes", DuplicateAttributes);
 
             settings.SetInteger("SimpCrv_PreviewThickness", PreviewThickness);
             settings.SetInteger("SimpCrv_AutoPreviewTimeout", AutoPreviewTimeout);
+            settings.SetInteger("SimpCrv_JointPinMode", JointPinMode);
+            settings.SetBool("SimpCrv_ShowMaxDevCallout", ShowMaxDevCallout);
+            settings.SetBool("SimpCrv_ShowControlPolygons", ShowControlPolygons);
 
             if (WindowLocation.HasValue)
             {
