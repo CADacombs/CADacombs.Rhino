@@ -6,6 +6,96 @@ using Rhino.Geometry;
 
 namespace CADacombs.Core.Curves
 {
+    /// <summary>
+    /// Thread-local nested progress and cooperative cancellation scope for long-running single-curve operations.
+    /// Zero overhead when inactive; enables smooth intra-curve progress bars and mid-curve Esc / timeout aborts.
+    /// </summary>
+    public static class CurveProgressScope
+    {
+        private sealed class ScopeState
+        {
+            public Action<double> OnProgress;
+            public Func<bool> ShouldAbort;
+            public double RangeStart;
+            public double RangeEnd;
+        }
+
+        private sealed class PopToken : IDisposable
+        {
+            private bool _disposed;
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                if (_stack != null && _stack.Count > 0)
+                    _stack.Pop();
+            }
+        }
+
+        private sealed class EmptyToken : IDisposable
+        {
+            public static readonly EmptyToken Instance = new EmptyToken();
+            public void Dispose() { }
+        }
+
+        [ThreadStatic]
+        private static Stack<ScopeState> _stack;
+
+        public static bool IsActive => _stack != null && _stack.Count > 0;
+
+        public static IDisposable Push(Action<double> onProgress, Func<bool> shouldAbort)
+        {
+            if (_stack == null) _stack = new Stack<ScopeState>();
+            _stack.Push(new ScopeState
+            {
+                OnProgress = onProgress,
+                ShouldAbort = shouldAbort,
+                RangeStart = 0.0,
+                RangeEnd = 1.0
+            });
+            return new PopToken();
+        }
+
+        public static IDisposable PushSubRange(double localStart, double localEnd)
+        {
+            if (_stack == null || _stack.Count == 0) return EmptyToken.Instance;
+            ScopeState parent = _stack.Peek();
+            double s = Math.Max(0.0, Math.Min(1.0, localStart));
+            double e = Math.Max(s, Math.Min(1.0, localEnd));
+            double span = parent.RangeEnd - parent.RangeStart;
+            _stack.Push(new ScopeState
+            {
+                OnProgress = parent.OnProgress,
+                ShouldAbort = parent.ShouldAbort,
+                RangeStart = parent.RangeStart + span * s,
+                RangeEnd = parent.RangeStart + span * e
+            });
+            return new PopToken();
+        }
+
+        public static void Report(double localFraction)
+        {
+            if (_stack == null || _stack.Count == 0) return;
+            ScopeState cur = _stack.Peek();
+            double clamped = Math.Max(0.0, Math.Min(1.0, localFraction));
+            double mapped = cur.RangeStart + (cur.RangeEnd - cur.RangeStart) * clamped;
+            cur.OnProgress?.Invoke(mapped);
+        }
+
+        public static bool IsAbortRequested()
+        {
+            if (_stack == null || _stack.Count == 0) return false;
+            var fn = _stack.Peek().ShouldAbort;
+            return fn != null && fn();
+        }
+
+        public static void ThrowIfAborted()
+        {
+            if (IsAbortRequested())
+                throw new OperationCanceledException();
+        }
+    }
+
     public static class SimplifyCrvLogic
     {
         private struct ContinuityTiers
@@ -202,7 +292,7 @@ namespace CADacombs.Core.Curves
                 SimplifyCrvOptions.AbsorbMicroSegments);
         }
 
-        // Full 31-parameter pipeline entry point (priorityMode: 0 = Simpler curve types, 1 = Joint continuity; -1 = use SimplifyCrvOptions.PriorityMode)
+        // Backward-compatible 31-parameter pipeline overload
         public static (Curve ResultCurve, int OriginalSegments, int NewSegments, double MaxDev) ExecutePipeline(
             Curve inputCurve,
             double distTol,
@@ -236,6 +326,76 @@ namespace CADacombs.Core.Curves
             bool preserveOtherRationalConics,
             bool absorbMicroSegments)
         {
+            return ExecutePipeline(
+                inputCurve,
+                distTol,
+                minKinkAngleDeg,
+                lineTol,
+                arcBulgeTol,
+                minSegLen,
+                doSpansToLines,
+                doSpansToArcs,
+                doSmoothJoints,
+                smoothJointsMode,
+                doSpansToBeziers,
+                targetDegrees,
+                doMakeUniform,
+                knotSplitMode,
+                doPolylineOutput,
+                smoothLineMode,
+                smoothArcMode,
+                smoothNurbsMode,
+                smoothIncrAsNeeded,
+                smoothPreventExtraInflections,
+                smoothPreserveInternalContinuity,
+                smoothMaxInternalContinuity,
+                smoothPreserveOpenEnds,
+                uniformTargetDegrees,
+                priorityMode,
+                bezierMatchInputDegree,
+                uniformIncreaseSpans,
+                convertToNonrational,
+                preserveArcShapedCurves,
+                preserveOtherRationalConics,
+                absorbMicroSegments,
+                SimplifyCrvOptions.PriorityBudgetPct);
+        }
+
+        // Full 32-parameter pipeline entry point (priorityMode: 0 = Simpler curve types, 1 = Joint continuity; priorityBudgetPct: 5..95, <=0 uses SimplifyCrvOptions.PriorityBudgetPct)
+        public static (Curve ResultCurve, int OriginalSegments, int NewSegments, double MaxDev) ExecutePipeline(
+            Curve inputCurve,
+            double distTol,
+            double minKinkAngleDeg,
+            double lineTol,
+            double arcBulgeTol,
+            double minSegLen,
+            bool doSpansToLines,
+            bool doSpansToArcs,
+            bool doSmoothJoints,
+            int smoothJointsMode,
+            bool doSpansToBeziers,
+            List<int> targetDegrees,
+            bool doMakeUniform,
+            int knotSplitMode,
+            bool doPolylineOutput,
+            int smoothLineMode,
+            int smoothArcMode,
+            int smoothNurbsMode,
+            int smoothIncrAsNeeded,
+            bool smoothPreventExtraInflections,
+            bool smoothPreserveInternalContinuity,
+            int smoothMaxInternalContinuity,
+            int smoothPreserveOpenEnds,
+            List<int> uniformTargetDegrees,
+            int priorityMode,
+            bool bezierMatchInputDegree,
+            bool uniformIncreaseSpans,
+            bool convertToNonrational,
+            bool preserveArcShapedCurves,
+            bool preserveOtherRationalConics,
+            bool absorbMicroSegments,
+            int priorityBudgetPct)
+        {
             if (inputCurve == null) return (null, 0, 0, 0.0);
 
             int effPriority = priorityMode >= 0 ? priorityMode : SimplifyCrvOptions.PriorityMode;
@@ -249,6 +409,16 @@ namespace CADacombs.Core.Curves
             }
 
             List<int> effUniformDegrees = uniformTargetDegrees ?? SimplifyCrvOptions.UniformTargetDegrees;
+            int rawBudgetPct = priorityBudgetPct > 0 ? priorityBudgetPct : SimplifyCrvOptions.PriorityBudgetPct;
+            int effBudgetPct = Math.Max(5, Math.Min(95, rawBudgetPct));
+            bool hasBezierTargetsGlobal = bezierMatchInputDegree || (targetDegrees != null && targetDegrees.Count > 0);
+            bool hasDistTolConversions = doSpansToArcs ||
+                                         (doSpansToBeziers && hasBezierTargetsGlobal) ||
+                                         (doMakeUniform && effUniformDegrees != null && effUniformDegrees.Count > 0);
+            double primarySoftTol = (doSmoothJoints && hasDistTolConversions)
+                ? distTol * (effBudgetPct / 100.0)
+                : distTol;
+
             double docAbsTol = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelAbsoluteTolerance : 1e-3;
             double arcSampleTol = Math.Min(Math.Max(1e-6, 0.1 * docAbsTol), Math.Max(1e-6, distTol));
             int originalSegs = (inputCurve is PolyCurve pcOriginal) ? pcOriginal.SegmentCount : 1;
@@ -301,14 +471,27 @@ namespace CADacombs.Core.Curves
                     return (null, 0.0, "Skipped closed curve with intentional seam kink.");
                 }
 
+                double arcPrimaryTol = (!prioritizeContinuity && primarySoftTol < distTol) ? primarySoftTol : distTol;
                 var evalRes = ConvertToArcLogic.GetArcCurve(
                     c,
                     docTol: arcSampleTol,
-                    overrideDevTol: distTol,
+                    overrideDevTol: arcPrimaryTol,
                     overrideMinLen: 0.0,
                     bypassMaxRadius: true,
                     overrideTanTol: 30.0,
                     overrideTolByRatio: false);
+
+                if (evalRes.arcCurve == null && arcPrimaryTol < distTol)
+                {
+                    evalRes = ConvertToArcLogic.GetArcCurve(
+                        c,
+                        docTol: arcSampleTol,
+                        overrideDevTol: distTol,
+                        overrideMinLen: 0.0,
+                        bypassMaxRadius: true,
+                        overrideTanTol: 30.0,
+                        overrideTolByRatio: false);
+                }
 
                 if (evalRes.arcCurve != null && !c.IsClosed)
                 {
@@ -461,11 +644,30 @@ namespace CADacombs.Core.Curves
                         var nc = crvToEval.ToNurbsCurve();
                         if (nc != null)
                         {
+                            CurveProgressScope.ThrowIfAborted();
                             IList<Curve> srcSegs = batch.Count > 1 ? batch : null;
-                            var result = SpanConversionUtils.ConvertBetweenKnots(
-                                nc, evaluator, tolByRatio, tolRatio, devTol, minLen, bulgeTol,
-                                onlySplitAtFullyMultipleKnots, minKinkAngleDeg, srcSegs);
-                            nc.Dispose();
+                            int batchEvalCount = 0;
+                            double batchEstEvals = Math.Max(4.0, nc.SpanCount * 3.0);
+                            SpanConversionUtils.CurveEvaluator trackedBatchEval = CurveProgressScope.IsActive
+                                ? (SpanConversionUtils.CurveEvaluator)(sp =>
+                                {
+                                    CurveProgressScope.ThrowIfAborted();
+                                    batchEvalCount++;
+                                    CurveProgressScope.Report(batchEvalCount / (batchEvalCount + batchEstEvals));
+                                    return evaluator(sp);
+                                })
+                                : evaluator;
+                            (Curve[] Segments, double MaxDev)? result;
+                            try
+                            {
+                                result = SpanConversionUtils.ConvertBetweenKnots(
+                                    nc, trackedBatchEval, tolByRatio, tolRatio, devTol, minLen, bulgeTol,
+                                    onlySplitAtFullyMultipleKnots, minKinkAngleDeg, srcSegs);
+                            }
+                            finally
+                            {
+                                nc.Dispose();
+                            }
 
                             if (result.HasValue)
                             {
@@ -494,39 +696,56 @@ namespace CADacombs.Core.Curves
                         ClearBatchResources();
                     }
 
-                    for (int i = 0; i < pc.SegmentCount; i++)
+                    int segTotal = Math.Max(1, pc.SegmentCount);
+                    try
                     {
-                        Curve rawSeg = pc.SegmentCurve(i);
-                        Curve seg = rawSeg?.DuplicateCurve();
-                        if (seg == null) continue;
-
-                        Curve cachedConv = null;
-                        double cachedDev = 0.0;
-                        bool canBatch = !skipCheck(seg) &&
-                                        TryProbePolySegment(
-                                            seg, evaluator, tolByRatio, tolRatio, devTol,
-                                            onlySplitAtFullyMultipleKnots, minKinkAngleDeg,
-                                            out cachedConv, out cachedDev);
-
-                        if (!canBatch)
+                        for (int i = 0; i < pc.SegmentCount; i++)
                         {
-                            cachedConv?.Dispose();
-                            FlushBatch();
-                            AppendSegmentSafe(newPc, seg);
-                            seg.Dispose();
-                        }
-                        else
-                        {
-                            if (batch.Count > 0 && ShouldBreakPolyCurveBatch(batch[batch.Count - 1], seg, batchSplitGuardMode, docAbsTol, minKinkAngleDeg))
+                            CurveProgressScope.ThrowIfAborted();
+                            double s0 = i / (double)segTotal;
+                            double s1 = (i + 1) / (double)segTotal;
+                            using (CurveProgressScope.PushSubRange(s0, s1))
                             {
-                                FlushBatch();
+                                Curve rawSeg = pc.SegmentCurve(i);
+                                Curve seg = rawSeg?.DuplicateCurve();
+                                if (seg == null) continue;
+
+                                Curve cachedConv = null;
+                                double cachedDev = 0.0;
+                                bool canBatch = !skipCheck(seg) &&
+                                                TryProbePolySegment(
+                                                    seg, evaluator, tolByRatio, tolRatio, devTol,
+                                                    onlySplitAtFullyMultipleKnots, minKinkAngleDeg,
+                                                    out cachedConv, out cachedDev);
+
+                                if (!canBatch)
+                                {
+                                    cachedConv?.Dispose();
+                                    FlushBatch();
+                                    AppendSegmentSafe(newPc, seg);
+                                    seg.Dispose();
+                                }
+                                else
+                                {
+                                    if (batch.Count > 0 && ShouldBreakPolyCurveBatch(batch[batch.Count - 1], seg, batchSplitGuardMode, docAbsTol, minKinkAngleDeg))
+                                    {
+                                        FlushBatch();
+                                    }
+                                    batch.Add(seg);
+                                    batchCachedSingle.Add(cachedConv);
+                                    batchCachedDev.Add(cachedDev);
+                                }
+                                CurveProgressScope.Report(1.0);
                             }
-                            batch.Add(seg);
-                            batchCachedSingle.Add(cachedConv);
-                            batchCachedDev.Add(cachedDev);
                         }
+                        FlushBatch();
                     }
-                    FlushBatch();
+                    catch (OperationCanceledException)
+                    {
+                        ClearBatchResources();
+                        newPc.Dispose();
+                        throw;
+                    }
 
                     if (!modified)
                     {
@@ -553,8 +772,30 @@ namespace CADacombs.Core.Curves
                     var nc = curve.ToNurbsCurve();
                     if (nc == null) return (curve, 0.0);
 
-                    var result = SpanConversionUtils.ConvertBetweenKnots(
-                        nc, evaluator, tolByRatio, tolRatio, devTol, minLen, bulgeTol, onlySplitAtFullyMultipleKnots, minKinkAngleDeg);
+                    CurveProgressScope.ThrowIfAborted();
+                    int singleEvalCount = 0;
+                    double singleEstEvals = Math.Max(4.0, nc.SpanCount * 3.0);
+                    SpanConversionUtils.CurveEvaluator trackedEval = CurveProgressScope.IsActive
+                        ? (SpanConversionUtils.CurveEvaluator)(sp =>
+                        {
+                            CurveProgressScope.ThrowIfAborted();
+                            singleEvalCount++;
+                            CurveProgressScope.Report(singleEvalCount / (singleEvalCount + singleEstEvals));
+                            return evaluator(sp);
+                        })
+                        : evaluator;
+
+                    (Curve[] Segments, double MaxDev)? result;
+                    try
+                    {
+                        result = SpanConversionUtils.ConvertBetweenKnots(
+                            nc, trackedEval, tolByRatio, tolRatio, devTol, minLen, bulgeTol, onlySplitAtFullyMultipleKnots, minKinkAngleDeg);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        nc.Dispose();
+                        throw;
+                    }
 
                     if (result.HasValue)
                     {
@@ -591,13 +832,15 @@ namespace CADacombs.Core.Curves
             {
                 if (!doSmoothJoints) return seed.DuplicateCurve();
 
-                using (CurveMatchMath.PushAllowedDegreesScope(allowedBez, allowedUni))
+                Curve RunSingleSmoothPass(double passDevTol)
                 {
+                    CurveProgressScope.ThrowIfAborted();
                     Curve solved = ApplyAdjustContinuity(
-                        seed, inputCurve, distTol, minKinkAngleDeg, smoothJointsMode,
+                        seed, inputCurve, passDevTol, minKinkAngleDeg, smoothJointsMode,
                         smoothLineMode, smoothArcMode, smoothNurbsMode, smoothIncrAsNeeded,
                         smoothPreventExtraInflections, smoothPreserveInternalContinuity,
-                        smoothMaxInternalContinuity, smoothPreserveOpenEnds);
+                        smoothMaxInternalContinuity, smoothPreserveOpenEnds,
+                        globalDevTol: distTol);
 
                     if (solved == null || ReferenceEquals(solved, seed))
                         return seed.DuplicateCurve();
@@ -616,6 +859,44 @@ namespace CADacombs.Core.Curves
                     standalone.Dispose();
                     return seed.DuplicateCurve();
                 }
+
+                using (CurveMatchMath.PushAllowedDegreesScope(allowedBez, allowedUni))
+                {
+                    Curve softSolved = RunSingleSmoothPass(primarySoftTol);
+                    if (primarySoftTol >= distTol || !(seed is PolyCurve))
+                        return softSolved;
+
+                    ContinuityTiers softTiers = EvaluateContinuityTiers(softSolved, docAbsTol);
+                    bool hasUnmetTarget =
+                        softTiers.Gap > 0 ||
+                        (smoothJointsMode == 0 && softTiers.BelowG1 > 0) ||
+                        ((smoothJointsMode == 1 || smoothJointsMode == 2) && softTiers.BelowG2 > 0) ||
+                        ((smoothJointsMode == 3 || smoothJointsMode == 4) && softTiers.BelowG3 > 0);
+
+                    if (!hasUnmetTarget && !CurvesIdentical(seed, softSolved))
+                        return softSolved;
+
+                    Curve fullSolved = RunSingleSmoothPass(distTol);
+                    ContinuityTiers fullTiers = EvaluateContinuityTiers(fullSolved, docAbsTol);
+                    bool noWorsening = fullTiers.Gap <= softTiers.Gap &&
+                                       fullTiers.BelowG1 <= softTiers.BelowG1 &&
+                                       fullTiers.BelowG2 <= softTiers.BelowG2 &&
+                                       fullTiers.BelowG3 <= softTiers.BelowG3;
+                    bool strictlyBetter = noWorsening &&
+                                          (fullTiers.Gap < softTiers.Gap ||
+                                           fullTiers.BelowG1 < softTiers.BelowG1 ||
+                                           fullTiers.BelowG2 < softTiers.BelowG2 ||
+                                           fullTiers.BelowG3 < softTiers.BelowG3);
+
+                    if (strictlyBetter)
+                    {
+                        softSolved.Dispose();
+                        return fullSolved;
+                    }
+
+                    fullSolved.Dispose();
+                    return softSolved;
+                }
             }
 
             void RunMicroSegmentAbsorptionIfEnabled()
@@ -628,7 +909,46 @@ namespace CADacombs.Core.Curves
                     targetDegrees, convertToNonrational, docAbsTol));
             }
 
-            RunMicroSegmentAbsorptionIfEnabled();
+            bool hasUniTargetsGlobal = effUniformDegrees != null && effUniformDegrees.Count > 0;
+            double stageCursor = 0.0;
+            double totalStageWeight = 4.0 + (absorbMicroSegments && minSegLen > RhinoMath.ZeroTolerance ? 4.0 : 0.0);
+            if (!prioritizeContinuity)
+            {
+                if (doSpansToLines) totalStageWeight += 12.0;
+                if (doSpansToArcs) totalStageWeight += 20.0;
+                if (knotSplitMode >= 1) totalStageWeight += 3.0;
+                if (doSpansToBeziers && hasBezierTargetsGlobal) totalStageWeight += 30.0;
+                if (doMakeUniform && hasUniTargetsGlobal) totalStageWeight += 20.0;
+                if (doSmoothJoints) totalStageWeight += 25.0;
+                if (knotSplitMode == 2) totalStageWeight += 3.0;
+                if (doSmoothJoints && (smoothLineMode == 2 || smoothArcMode == 2)) totalStageWeight += 15.0;
+            }
+            else
+            {
+                if (knotSplitMode >= 1) totalStageWeight += 3.0;
+                totalStageWeight += 25.0; // Baseline + Lines
+                if (doSpansToArcs) totalStageWeight += 25.0;
+                if (knotSplitMode == 2 || doSpansToLines) totalStageWeight += 8.0;
+                if (doSpansToBeziers && hasBezierTargetsGlobal) totalStageWeight += 25.0;
+                if (doMakeUniform && hasUniTargetsGlobal) totalStageWeight += 20.0;
+            }
+
+            IDisposable BeginStage(double weight)
+            {
+                CurveProgressScope.ThrowIfAborted();
+                double s0 = stageCursor / totalStageWeight;
+                stageCursor = Math.Min(totalStageWeight, stageCursor + weight);
+                double s1 = stageCursor / totalStageWeight;
+                return CurveProgressScope.PushSubRange(s0, s1);
+            }
+
+            try
+            {
+            using (BeginStage(absorbMicroSegments && minSegLen > RhinoMath.ZeroTolerance ? 4.0 : 0.0))
+            {
+                RunMicroSegmentAbsorptionIfEnabled();
+                CurveProgressScope.Report(1.0);
+            }
 
             if (!prioritizeContinuity)
             {
@@ -639,24 +959,36 @@ namespace CADacombs.Core.Curves
                 // 1. CONVERT SPANS TO LINES
                 if (doSpansToLines)
                 {
-                    ApplyStepIfValid(c => ProcessSpans(
-                        c, lineEval, cv => cv is LineCurve || cv is PolylineCurve,
-                        false, 0.0, lineTol, minSegLen, 0.0, false, 0).Curve);
+                    using (BeginStage(12.0))
+                    {
+                        ApplyStepIfValid(c => ProcessSpans(
+                            c, lineEval, cv => cv is LineCurve || cv is PolylineCurve,
+                            false, 0.0, lineTol, minSegLen, 0.0, false, 0).Curve);
+                        CurveProgressScope.Report(1.0);
+                    }
                 }
 
                 // 2. CONVERT SPANS TO ARCS
                 if (doSpansToArcs)
                 {
-                    ApplyStepIfValid(c => ProcessSpans(
-                        c, arcEval, cv => cv is LineCurve || cv is PolylineCurve || cv is ArcCurve,
-                        false, 0.0, distTol, minSegLen, arcBulgeTol, false, 0).Curve);
+                    using (BeginStage(20.0))
+                    {
+                        ApplyStepIfValid(c => ProcessSpans(
+                            c, arcEval, cv => cv is LineCurve || cv is PolylineCurve || cv is ArcCurve,
+                            false, 0.0, distTol, minSegLen, arcBulgeTol, false, 0).Curve);
+                        CurveProgressScope.Report(1.0);
+                    }
                 }
 
                 // 3. SPLIT GEOMETRIC KINKS
                 if (knotSplitMode >= 1)
                 {
-                    ApplyExactSplitStep(1);
-                    RunMicroSegmentAbsorptionIfEnabled();
+                    using (BeginStage(3.0))
+                    {
+                        ApplyExactSplitStep(1);
+                        RunMicroSegmentAbsorptionIfEnabled();
+                        CurveProgressScope.Report(1.0);
+                    }
                 }
 
                 // 4. CONVERT SECTIONS TO BEZIERS (lowest enabled degree within distTol, or matching input degree)
@@ -670,23 +1002,37 @@ namespace CADacombs.Core.Curves
                 int maxBezDegBefore = GetMaxBezierDegree(currentCurve, convertToNonrational);
                 if (doSpansToBeziers && hasBezierTargets)
                 {
-                    SpanConversionUtils.CurveEvaluator bezierEval = span =>
+                    using (BeginStage(30.0))
                     {
-                        if (IsProtectedConicOrArcSpan(span, preserveArcShapedCurves, preserveOtherRationalConics))
-                            return (null, 0.0, "Skipped protected arc or rational conic span.");
+                        SpanConversionUtils.CurveEvaluator bezierEval = span =>
+                        {
+                            if (IsProtectedConicOrArcSpan(span, preserveArcShapedCurves, preserveOtherRationalConics))
+                                return (null, 0.0, "Skipped protected arc or rational conic span.");
 
-                        var evalRes = ConvertToBezierLogic.TryConvert(
-                            span, targetDegrees, true, distTol,
-                            KnotRemovalUtils.PreserveEndType.Tangency, convertToNonrational,
-                            includeLines: true, includeArcs: !preserveArcShapedCurves, includeOtherConical: true,
-                            includeRational: true, includeBeziers: true, debug: false,
-                            matchInputDegree: bezierMatchInputDegree);
-                        return (evalRes.Bezier, evalRes.Deviation, evalRes.Log);
-                    };
+                            var evalRes = ConvertToBezierLogic.TryConvert(
+                                span, targetDegrees, true, primarySoftTol,
+                                KnotRemovalUtils.PreserveEndType.Tangency, convertToNonrational,
+                                includeLines: true, includeArcs: !preserveArcShapedCurves, includeOtherConical: true,
+                                includeRational: true, includeBeziers: true, debug: false,
+                                matchInputDegree: bezierMatchInputDegree);
 
-                    ApplyStepIfValid(c => ProcessSpans(
-                        c, bezierEval, skipBezierCurve,
-                        false, 0.0, distTol, minSegLen, 0.0, true, knotSplitMode).Curve);
+                            if (evalRes.Bezier == null && primarySoftTol < distTol)
+                            {
+                                evalRes = ConvertToBezierLogic.TryConvert(
+                                    span, targetDegrees, true, distTol,
+                                    KnotRemovalUtils.PreserveEndType.Tangency, convertToNonrational,
+                                    includeLines: true, includeArcs: !preserveArcShapedCurves, includeOtherConical: true,
+                                    includeRational: true, includeBeziers: true, debug: false,
+                                    matchInputDegree: bezierMatchInputDegree);
+                            }
+                            return (evalRes.Bezier, evalRes.Deviation, evalRes.Log);
+                        };
+
+                        ApplyStepIfValid(c => ProcessSpans(
+                            c, bezierEval, skipBezierCurve,
+                            false, 0.0, distTol, minSegLen, 0.0, true, knotSplitMode).Curve);
+                        CurveProgressScope.Report(1.0);
+                    }
                 }
                 int maxBezDegAfter = GetMaxBezierDegree(currentCurve, convertToNonrational);
                 bool bezierDegreeWasReduced = maxBezDegBefore > 0 && maxBezDegAfter > 0 && maxBezDegAfter < maxBezDegBefore;
@@ -694,62 +1040,182 @@ namespace CADacombs.Core.Curves
                 // 5. MAKE UNIFORM
                 if (doMakeUniform && effUniformDegrees != null && effUniformDegrees.Count > 0)
                 {
-                    Func<Curve, bool> skipUniformCurve = cv =>
-                        cv is LineCurve ||
-                        cv is PolylineCurve ||
-                        cv is ArcCurve ||
-                        IsProtectedConicOrArcSpan(cv, preserveArcShapedCurves, preserveOtherRationalConics) ||
-                        (cv is NurbsCurve n && n.SpanCount == 1 && (!convertToNonrational || !n.IsRational));
-
-                    SpanConversionUtils.CurveEvaluator uniformEval = span =>
+                    using (BeginStage(20.0))
                     {
-                        if (skipUniformCurve(span))
-                            return (null, 0.0, "Skipped primitive, protected conic, or single-span Bezier.");
+                        Func<Curve, bool> skipUniformCurve = cv =>
+                            cv is LineCurve ||
+                            cv is PolylineCurve ||
+                            cv is ArcCurve ||
+                            IsProtectedConicOrArcSpan(cv, preserveArcShapedCurves, preserveOtherRationalConics) ||
+                            (cv is NurbsCurve n && n.SpanCount == 1 && (!convertToNonrational || !n.IsRational));
 
-                        var evalRes = ConvertToUniformCurveLogic.TryMakeUniform(
-                            span, effUniformDegrees, true, distTol, true, false,
-                            convertToNonrational, uniformIncreaseSpans, 48);
-                        if (evalRes.UniformCurve != null && span.IsClosed &&
-                            HasClosedSeamHardKink(span, minKinkAngleDeg) &&
-                            !HasClosedSeamHardKink(evalRes.UniformCurve, minKinkAngleDeg))
+                        SpanConversionUtils.CurveEvaluator uniformEval = span =>
                         {
-                            evalRes.UniformCurve.Dispose();
-                            return (null, evalRes.Deviation, "Skipped periodic rebuild across intentional closed seam kink.");
-                        }
-                        return (evalRes.UniformCurve, evalRes.Deviation, evalRes.Log);
-                    };
+                            if (skipUniformCurve(span))
+                                return (null, 0.0, "Skipped primitive, protected conic, or single-span Bezier.");
 
-                    ApplyStepIfValid(c => ProcessSpans(
-                        c, uniformEval, skipUniformCurve,
-                        false, 0.0, distTol, minSegLen, 0.0, true, knotSplitMode).Curve);
+                            var evalRes = ConvertToUniformCurveLogic.TryMakeUniform(
+                                span, effUniformDegrees, true, primarySoftTol, true, false,
+                                convertToNonrational, uniformIncreaseSpans, 48);
+
+                            if (evalRes.UniformCurve == null && primarySoftTol < distTol)
+                            {
+                                evalRes = ConvertToUniformCurveLogic.TryMakeUniform(
+                                    span, effUniformDegrees, true, distTol, true, false,
+                                    convertToNonrational, uniformIncreaseSpans, 48);
+                            }
+                            if (evalRes.UniformCurve != null && span.IsClosed &&
+                                HasClosedSeamHardKink(span, minKinkAngleDeg) &&
+                                !HasClosedSeamHardKink(evalRes.UniformCurve, minKinkAngleDeg))
+                            {
+                                evalRes.UniformCurve.Dispose();
+                                return (null, evalRes.Deviation, "Skipped periodic rebuild across intentional closed seam kink.");
+                            }
+                            return (evalRes.UniformCurve, evalRes.Deviation, evalRes.Log);
+                        };
+
+                        ApplyStepIfValid(c => ProcessSpans(
+                            c, uniformEval, skipUniformCurve,
+                            false, 0.0, distTol, minSegLen, 0.0, true, knotSplitMode).Curve);
+                        CurveProgressScope.Report(1.0);
+                    }
                 }
 
                 // 6. SMOOTH JOINTS (do not undo degree reductions just chosen in Step 4 when G1 fallback is permitted)
+                int primCountBeforeSmooth = CountPrimitiveSegments(currentCurve);
                 if (doSmoothJoints)
                 {
-                    IEnumerable<int> allowedBez = null;
-                    if (doSpansToBeziers && !bezierMatchInputDegree && targetDegrees != null && targetDegrees.Count > 0)
+                    using (BeginStage(25.0))
                     {
-                        allowedBez = (bezierDegreeWasReduced && (smoothJointsMode <= 1 || smoothJointsMode == 3))
-                            ? targetDegrees.Where(d => d <= maxBezDegAfter).ToList()
-                            : targetDegrees;
-                    }
-                    IEnumerable<int> allowedUni = (doMakeUniform && effUniformDegrees != null) ? effUniformDegrees : null;
+                        IEnumerable<int> allowedBez = null;
+                        if (doSpansToBeziers && !bezierMatchInputDegree && targetDegrees != null && targetDegrees.Count > 0)
+                        {
+                            allowedBez = (bezierDegreeWasReduced && (smoothJointsMode <= 1 || smoothJointsMode == 3))
+                                ? targetDegrees.Where(d => d <= maxBezDegAfter).ToList()
+                                : targetDegrees;
+                        }
+                        IEnumerable<int> allowedUni = (doMakeUniform && effUniformDegrees != null) ? effUniformDegrees : null;
 
-                    using (CurveMatchMath.PushAllowedDegreesScope(allowedBez, allowedUni))
-                    {
-                        ApplyStepIfValid(c => ApplyAdjustContinuity(
-                            c, inputCurve, distTol, minKinkAngleDeg, smoothJointsMode,
-                            smoothLineMode, smoothArcMode, smoothNurbsMode, smoothIncrAsNeeded,
-                            smoothPreventExtraInflections, smoothPreserveInternalContinuity,
-                            smoothMaxInternalContinuity, smoothPreserveOpenEnds));
+                        using (CurveMatchMath.PushAllowedDegreesScope(allowedBez, allowedUni))
+                        {
+                            ApplyStepIfValid(c => ApplyAdjustContinuity(
+                                c, inputCurve, distTol, minKinkAngleDeg, smoothJointsMode,
+                                smoothLineMode, smoothArcMode, smoothNurbsMode, smoothIncrAsNeeded,
+                                smoothPreventExtraInflections, smoothPreserveInternalContinuity,
+                                smoothMaxInternalContinuity, smoothPreserveOpenEnds));
+                        }
+                        CurveProgressScope.Report(1.0);
                     }
                 }
 
                 // 7. SPLIT CURVATURE BREAKS
                 if (knotSplitMode == 2)
                 {
-                    ApplyExactSplitStep(2);
+                    using (BeginStage(3.0))
+                    {
+                        ApplyExactSplitStep(2);
+                        CurveProgressScope.Report(1.0);
+                    }
+                }
+
+                // 7b. SIMPLIFY PRIMITIVES NEWLY CONVERTED TO MULTI-SPAN NURBS BY SMOOTH JOINTS (ConvertToNURBS)
+                if (doSmoothJoints && (smoothLineMode == 2 || smoothArcMode == 2))
+                using (BeginStage(15.0))
+                if (CountPrimitiveSegments(currentCurve) < primCountBeforeSmooth)
+                {
+                    Curve postSmoothRef = currentCurve.DuplicateCurve();
+                    ContinuityTiers postSmoothTiers = EvaluateContinuityTiers(postSmoothRef, docAbsTol);
+                    try
+                    {
+                        double jointLookupTol = Math.Max(1e-4, 2.0 * docAbsTol);
+                        if (doSpansToBeziers && hasBezierTargets)
+                        {
+                            List<Point3d> g2Pts = CollectHighContinuityPoints(currentCurve, docAbsTol, 2);
+                            List<Point3d> g3Pts = CollectHighContinuityPoints(currentCurve, docAbsTol, 3);
+                            SpanConversionUtils.CurveEvaluator postBezEval = span =>
+                            {
+                                if (IsProtectedConicOrArcSpan(span, preserveArcShapedCurves, preserveOtherRationalConics))
+                                    return (null, 0.0, "Skipped protected arc or rational conic span.");
+
+                                bool needG3 = HasNearbyPoint(g3Pts, span.PointAtStart, jointLookupTol) ||
+                                              HasNearbyPoint(g3Pts, span.PointAtEnd, jointLookupTol);
+                                bool needCurv = needG3 ||
+                                                HasNearbyPoint(g2Pts, span.PointAtStart, jointLookupTol) ||
+                                                HasNearbyPoint(g2Pts, span.PointAtEnd, jointLookupTol);
+                                var preserveType = needCurv
+                                    ? KnotRemovalUtils.PreserveEndType.Curvature
+                                    : KnotRemovalUtils.PreserveEndType.Tangency;
+
+                                Curve shapeRef = (needCurv && span is NurbsCurve snc && snc.SpanCount > 1)
+                                    ? TryExtractMatchingInputSubCurve(inputCurve, span, distTol)
+                                    : null;
+                                try
+                                {
+                                    var evalRes = ConvertToBezierLogic.TryConvert(
+                                        span, targetDegrees, true, distTol,
+                                        preserveType, convertToNonrational,
+                                        includeLines: true, includeArcs: !preserveArcShapedCurves, includeOtherConical: true,
+                                        includeRational: true, includeBeziers: true, debug: false,
+                                        matchInputDegree: bezierMatchInputDegree,
+                                        preserveEndG3: needG3,
+                                        shapeReference: shapeRef);
+                                    return (evalRes.Bezier, evalRes.Deviation, evalRes.Log);
+                                }
+                                finally
+                                {
+                                    shapeRef?.Dispose();
+                                }
+                            };
+
+                            TryApplyContinuityGuardedSpanStep(
+                                ref currentCurve, ref postSmoothRef, ref postSmoothTiers, ref anyGeometricChange,
+                                inputCurve, distTol, docAbsTol,
+                                c => ProcessSpans(
+                                    c, postBezEval, skipBezierCurve,
+                                    false, 0.0, distTol, minSegLen, 0.0, true, knotSplitMode).Curve,
+                                postBezEval,
+                                skipBezierCurve,
+                                minSegLen);
+                        }
+
+                        if (doMakeUniform && effUniformDegrees != null && effUniformDegrees.Count > 0)
+                        {
+                            List<Point3d> g2Pts = CollectHighContinuityPoints(currentCurve, docAbsTol, 2);
+                            Func<Curve, bool> skipPostUni = cv =>
+                                cv is LineCurve ||
+                                cv is PolylineCurve ||
+                                cv is ArcCurve ||
+                                IsProtectedConicOrArcSpan(cv, preserveArcShapedCurves, preserveOtherRationalConics) ||
+                                (cv is NurbsCurve n && n.SpanCount == 1 && (!convertToNonrational || !n.IsRational));
+
+                            SpanConversionUtils.CurveEvaluator postUniEval = span =>
+                            {
+                                if (skipPostUni(span))
+                                    return (null, 0.0, "Skipped primitive, protected conic, or single-span Bezier.");
+
+                                bool needCurv = HasNearbyPoint(g2Pts, span.PointAtStart, jointLookupTol) ||
+                                                HasNearbyPoint(g2Pts, span.PointAtEnd, jointLookupTol);
+                                var evalRes = ConvertToUniformCurveLogic.TryMakeUniform(
+                                    span, effUniformDegrees, true, distTol, true, needCurv,
+                                    convertToNonrational, uniformIncreaseSpans, 48);
+                                return (evalRes.UniformCurve, evalRes.Deviation, evalRes.Log);
+                            };
+
+                            TryApplyContinuityGuardedSpanStep(
+                                ref currentCurve, ref postSmoothRef, ref postSmoothTiers, ref anyGeometricChange,
+                                inputCurve, distTol, docAbsTol,
+                                c => ProcessSpans(
+                                    c, postUniEval, skipPostUni,
+                                    false, 0.0, distTol, minSegLen, 0.0, true, knotSplitMode).Curve,
+                                postUniEval,
+                                skipPostUni,
+                                minSegLen);
+                        }
+                    }
+                    finally
+                    {
+                        postSmoothRef?.Dispose();
+                    }
                 }
             }
             else
@@ -765,8 +1231,12 @@ namespace CADacombs.Core.Curves
                 // 1. SPLIT GEOMETRIC KINKS FIRST
                 if (knotSplitMode >= 1)
                 {
-                    ApplyExactSplitStep(1);
-                    RunMicroSegmentAbsorptionIfEnabled();
+                    using (BeginStage(3.0))
+                    {
+                        ApplyExactSplitStep(1);
+                        RunMicroSegmentAbsorptionIfEnabled();
+                        CurveProgressScope.Report(1.0);
+                    }
                 }
 
                 Curve preAnalyticSeed = currentCurve.DuplicateCurve();
@@ -776,7 +1246,10 @@ namespace CADacombs.Core.Curves
                 try
                 {
                     // 2. ESTABLISH CONTINUITY BASELINE (+ CONTINUITY-SAFE LINES)
+                    using (BeginStage(25.0))
+                    {
                     Curve pureSmoothed = RunSmoothCandidate(preAnalyticSeed, allowedBez, allowedUni);
+                    CurveProgressScope.Report(0.35);
                     ContinuityTiers pureTiers = EvaluateContinuityTiers(pureSmoothed, docAbsTol);
 
                     bool adoptedLines = false;
@@ -834,8 +1307,11 @@ namespace CADacombs.Core.Curves
 
                                 try
                                 {
+                                    int runIdx = 0;
                                     foreach (var run in runs)
                                     {
+                                        CurveProgressScope.ThrowIfAborted();
+                                        CurveProgressScope.Report(0.45 + 0.50 * (runIdx++ / (double)Math.Max(1, runs.Count)));
                                         int adjStart = run.StartIdx + indexShift;
                                         int adjCount = run.Count;
                                         if (adjStart < 0 || adjStart + adjCount > workingLineSeed.SegmentCount)
@@ -922,11 +1398,15 @@ namespace CADacombs.Core.Curves
                         pureSmoothed.Dispose();
                     }
 
+                    CurveProgressScope.Report(1.0);
+                    } // end Stage 2 progress scope
+
                     baselineRef = currentCurve.DuplicateCurve();
                     ContinuityTiers baselineTiers = EvaluateContinuityTiers(baselineRef, docAbsTol);
 
                     // 3. CONTINUITY-PRESERVING ARCS (batch fast-path + per-segment PolyCurve fallback)
                     if (doSpansToArcs)
+                    using (BeginStage(25.0))
                     {
                         bool batchAccepted = false;
                         var arcBatchRes = ProcessSpans(
@@ -990,6 +1470,8 @@ namespace CADacombs.Core.Curves
                                 int segCount = workingSeed.SegmentCount;
                                 for (int s = 0; s < segCount; s++)
                                 {
+                                    CurveProgressScope.ThrowIfAborted();
+                                    CurveProgressScope.Report(0.35 + 0.65 * (s / (double)Math.Max(1, segCount)));
                                     Curve seg = workingSeed.SegmentCurve(s)?.DuplicateCurve();
                                     if (seg == null) continue;
 
@@ -1049,16 +1531,18 @@ namespace CADacombs.Core.Curves
                         }
                     }
 
-                    // 4. SPLIT CURVATURE BREAKS AFTER SMOOTHING
+                    // 4 & 4b. SPLIT CURVATURE BREAKS + LINE CLEANUP
+                    using (BeginStage((knotSplitMode == 2 || doSpansToLines) ? 8.0 : 0.0))
+                    {
                     if (knotSplitMode == 2)
                     {
                         ApplyExactSplitStep(2);
                         baselineRef.Dispose();
                         baselineRef = currentCurve.DuplicateCurve();
                         baselineTiers = EvaluateContinuityTiers(baselineRef, docAbsTol);
+                        CurveProgressScope.Report(0.35);
                     }
 
-                    // 4b. CONTINUITY-PRESERVING LINE CLEANUP FOR SEGMENTS EXPOSED BY ARC EXTRACTION OR CURVATURE-BREAK SPLITTING
                     if (doSpansToLines)
                     {
                         Func<Curve, bool> skipLineCurve = cv => cv is LineCurve || cv is PolylineCurve;
@@ -1084,10 +1568,13 @@ namespace CADacombs.Core.Curves
                             skipLineCurve,
                             minSegLen);
                     }
+                    CurveProgressScope.Report(1.0);
+                    } // end Stage 4/4b progress scope
 
                     // 5. CONTINUITY-PRESERVING BEZIERS
                     bool hasBezierTargets = bezierMatchInputDegree || (targetDegrees != null && targetDegrees.Count > 0);
                     if (doSpansToBeziers && hasBezierTargets)
+                    using (BeginStage(25.0))
                     {
                         double jointLookupTol = Math.Max(1e-4, 2.0 * docAbsTol);
                         List<Point3d> g2Pts = CollectHighContinuityPoints(currentCurve, docAbsTol, 2);
@@ -1146,6 +1633,7 @@ namespace CADacombs.Core.Curves
 
                     // 6. CONTINUITY-PRESERVING UNIFORM
                     if (doMakeUniform && effUniformDegrees != null && effUniformDegrees.Count > 0)
+                    using (BeginStage(20.0))
                     {
                         double jointLookupTol = Math.Max(1e-4, 2.0 * docAbsTol);
                         List<Point3d> g2Pts = CollectHighContinuityPoints(currentCurve, docAbsTol);
@@ -1196,6 +1684,8 @@ namespace CADacombs.Core.Curves
             }
 
             // FINAL STAGE: POLYLINE OUTPUT (merge contiguous lines when checked; explode all PolylineCurves when unchecked)
+            using (BeginStage(4.0))
+            {
             Curve plStageOut = doPolylineOutput
                 ? PolylineOutputLogic.Execute(currentCurve, true)
                 : ExplodePolylinesToLineSegments(currentCurve, docAbsTol);
@@ -1238,7 +1728,15 @@ namespace CADacombs.Core.Curves
                 globalMaxDev = CurveMatchMath.GetMaximumDeviation(inputCurve, currentCurve);
             }
 
+            CurveProgressScope.Report(1.0);
             return (currentCurve, originalSegs, newSegs, globalMaxDev);
+            } // end Final stage progress scope
+            }
+            catch (OperationCanceledException)
+            {
+                currentCurve?.Dispose();
+                return (null, originalSegs, 0, 0.0);
+            }
         }
 
         private static void TryApplyContinuityGuardedSpanStep(
@@ -1254,7 +1752,13 @@ namespace CADacombs.Core.Curves
             Func<Curve, bool> skipCheck,
             double minSegLen)
         {
-            Curve batchOut = batchAction(currentCurve);
+            CurveProgressScope.ThrowIfAborted();
+            Curve batchOut;
+            using (CurveProgressScope.PushSubRange(0.0, 0.45))
+            {
+                batchOut = batchAction(currentCurve);
+            }
+            CurveProgressScope.Report(0.45);
             if (batchOut != null && !ReferenceEquals(batchOut, currentCurve))
             {
                 Curve standaloneBatch = batchOut.DuplicateCurve();
@@ -1279,6 +1783,8 @@ namespace CADacombs.Core.Curves
                 int count = pc.SegmentCount;
                 for (int s = 0; s < count; s++)
                 {
+                    CurveProgressScope.ThrowIfAborted();
+                    CurveProgressScope.Report(0.45 + 0.55 * (s / (double)Math.Max(1, count)));
                     if (!(currentCurve is PolyCurve curPc) || curPc.SegmentCount != count)
                         break;
 
@@ -1555,14 +2061,51 @@ namespace CADacombs.Core.Curves
                 var vA = ContinuityUtils.GetContinuityVectorsAt(ncA, tA, CurveEvaluationSide.Above);
                 int? level = ContinuityUtils.GetContinuityLevel(vB, vA, posTol, angTol, angTol, curvTol);
 
-                if (!level.HasValue) return -1;
-                return Math.Min(3, level.Value);
+                int result = level.HasValue ? Math.Min(3, level.Value) : -1;
+                if (ReferenceEquals(cB, cA) && !vB.Tangent.IsTiny() && !vA.Tangent.IsTiny() &&
+                    Math.Abs(tB - tA) <= 1e-12 * Math.Max(1.0, Math.Abs(tB)))
+                {
+                    int floorLvl = GetInteriorKnotParametricFloor(ncB, tB);
+                    if (floorLvl > result) result = floorLvl;
+                }
+                return result;
             }
             finally
             {
                 if (ownsB) ncB.Dispose();
                 if (ownsA) ncA.Dispose();
             }
+        }
+
+        private static int GetInteriorKnotParametricFloor(NurbsCurve nc, double t)
+        {
+            if (nc == null) return -1;
+            double tTol = 1e-12 * Math.Max(1.0, Math.Abs(t));
+            int mult = 0;
+            for (int i = nc.Degree; i < nc.Knots.Count - nc.Degree; i++)
+            {
+                if (Math.Abs(nc.Knots[i] - t) <= tTol)
+                    mult++;
+            }
+            return mult > 0 ? Math.Min(3, Math.Max(0, nc.Degree - mult)) : -1;
+        }
+
+        private static int CountPrimitiveSegments(Curve crv)
+        {
+            if (crv == null) return 0;
+            if (crv is LineCurve || crv is PolylineCurve || crv is ArcCurve) return 1;
+            if (crv is PolyCurve pc)
+            {
+                int count = 0;
+                for (int i = 0; i < pc.SegmentCount; i++)
+                {
+                    Curve s = pc.SegmentCurve(i);
+                    if (s is LineCurve || s is PolylineCurve || s is ArcCurve)
+                        count++;
+                }
+                return count;
+            }
+            return 0;
         }
 
         private static int CountArcCurves(Curve crv)
@@ -2454,6 +2997,13 @@ namespace CADacombs.Core.Curves
                         vB, vA, strictPosTol, strictAngleTol, strictAngleTol, strictCurvTol);
                     int currentLevel = gLevel ?? 0;
 
+                    if (!vB.Tangent.IsTiny() && !vA.Tangent.IsTiny() &&
+                        Math.Abs(tBelow - tAbove) <= 1e-12 * Math.Max(1.0, Math.Abs(tBelow)))
+                    {
+                        int floorLvl = GetInteriorKnotParametricFloor(targetNc, tBelow);
+                        if (floorLvl > currentLevel) currentLevel = floorLvl;
+                    }
+
                     if (splitMode == 1 && currentLevel < 1) return true;
                     if (splitMode == 2 && currentLevel < 2) return true;
                     return false;
@@ -2554,10 +3104,12 @@ namespace CADacombs.Core.Curves
             bool preventExtraInflections,
             bool preserveInternalContinuity,
             int maxInternalContinuity,
-            int preserveOpenEnds)
+            int preserveOpenEnds,
+            double globalDevTol = -1.0)
         {
             if (curve is PolyCurve pc)
             {
+                double effGlobalTol = globalDevTol > 0.0 ? globalDevTol : distTol;
                 return PolyCurveSmoothingSolver.Solve(
                     pc,
                     continuityMode: mode,
@@ -2577,7 +3129,7 @@ namespace CADacombs.Core.Curves
                     preserveOpenEnds: preserveOpenEnds,
                     posTol: RhinoMath.ZeroTolerance,
                     globalRefCurve: inputRefCurve,
-                    globalDevTol: distTol,
+                    globalDevTol: effGlobalTol,
                     debug: false);
             }
 

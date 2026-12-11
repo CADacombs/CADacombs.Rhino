@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using Rhino;
@@ -192,7 +192,8 @@ namespace CADacombs.Commands.Modeling.Curves
                         SimplifyCrvOptions.ConvertToNonrational,
                         SimplifyCrvOptions.PreserveArcShapedCurves,
                         SimplifyCrvOptions.PreserveOtherRationalConics,
-                        SimplifyCrvOptions.AbsorbMicroSegments
+                        SimplifyCrvOptions.AbsorbMicroSegments,
+                        SimplifyCrvOptions.PriorityBudgetPct
                     );
 
                     if (debugLog && crvSw != null)

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using Rhino;
@@ -314,8 +314,7 @@ namespace CADacombs.Commands.Modeling.Curves
         }
 
         /// <summary>
-        /// Evaluates joint and interior-knot continuity pins across previewCurves and filters them
-        /// according to pinMode (All, UnmetOrFallback, or Off).
+        /// Backward-compatible overload: evaluates joint and interior-knot continuity dots together.
         /// </summary>
         public static List<(Point3d Pt, string Label, Color Color)> CollectContinuityPins(
             IList<Curve> previewCurves,
@@ -327,13 +326,44 @@ namespace CADacombs.Commands.Modeling.Curves
             double g2PlusAngleTolDeg = 2.0,
             double vectMagTolPct = 5.0)
         {
+            return CollectContinuityDots(
+                previewCurves, pinMode, targetContinuityLevel, minKinkAngleDeg,
+                distTol, docG1AngleTolDeg, g2PlusAngleTolDeg, vectMagTolPct,
+                showInternalKnots: pinMode != ContinuityPinMode.Off,
+                filterInternalKnotsByMode: true);
+        }
+
+        /// <summary>
+        /// Evaluates true-joint continuity dots (filtered by pinMode) and optional NURBS internal-knot
+        /// continuity dots independently across previewCurves.
+        /// </summary>
+        public static List<(Point3d Pt, string Label, Color Color)> CollectContinuityDots(
+            IList<Curve> previewCurves,
+            ContinuityPinMode pinMode,
+            int targetContinuityLevel,
+            double minKinkAngleDeg,
+            double distTol,
+            double docG1AngleTolDeg,
+            double g2PlusAngleTolDeg,
+            double vectMagTolPct,
+            bool showInternalKnots,
+            bool filterInternalKnotsByMode = false)
+        {
             var dots = new List<(Point3d Pt, string Label, Color Color)>();
-            if (previewCurves == null || previewCurves.Count == 0 || pinMode == ContinuityPinMode.Off)
+            if (previewCurves == null || previewCurves.Count == 0 ||
+                (pinMode == ContinuityPinMode.Off && !showInternalKnots))
+            {
                 return dots;
+            }
 
             // In UnmetOrFallback mode, use a strict tangent tolerance (<= 0.05 deg) so sub-degree
             // unsmoothed kinks (e.g. 0.25 deg < 1.0 deg doc angle tol) are surfaced rather than hidden.
-            double effG1AngTol = pinMode == ContinuityPinMode.UnmetOrFallback
+            double jointG1AngTol = pinMode == ContinuityPinMode.UnmetOrFallback
+                ? Math.Min(docG1AngleTolDeg, 0.05)
+                : docG1AngleTolDeg;
+
+            ContinuityPinMode knotMode = filterInternalKnotsByMode ? pinMode : ContinuityPinMode.All;
+            double knotG1AngTol = knotMode == ContinuityPinMode.UnmetOrFallback
                 ? Math.Min(docG1AngleTolDeg, 0.05)
                 : docG1AngleTolDeg;
 
@@ -344,8 +374,8 @@ namespace CADacombs.Commands.Modeling.Curves
                 Curve previewCurve = previewCurves[i];
                 if (previewCurve == null) continue;
                 EvaluateCurvePins(
-                    previewCurve, dots, pinMode, effTarget, minKinkAngleDeg,
-                    distTol, effG1AngTol, g2PlusAngleTolDeg, vectMagTolPct);
+                    previewCurve, dots, pinMode, showInternalKnots, knotMode, effTarget, minKinkAngleDeg,
+                    distTol, jointG1AngTol, knotG1AngTol, g2PlusAngleTolDeg, vectMagTolPct);
             }
 
             return dots;
@@ -354,17 +384,24 @@ namespace CADacombs.Commands.Modeling.Curves
         private static void EvaluateCurvePins(
             Curve crv,
             List<(Point3d, string, Color)> outDots,
-            ContinuityPinMode pinMode,
+            ContinuityPinMode jointMode,
+            bool showInternalKnots,
+            ContinuityPinMode knotMode,
             int targetLevel,
             double minKinkAngleDeg,
             double distTol,
-            double g1AngTolDeg,
+            double jointG1AngTolDeg,
+            double knotG1AngTolDeg,
             double g2PlusAngTolDeg,
             double vectMagTolPct)
         {
+            bool showJoints = jointMode != ContinuityPinMode.Off;
+
             if (crv is PolylineCurve plc)
             {
-                EmitPolylineInteriorPins(plc, outDots, pinMode, minKinkAngleDeg);
+                if (!showJoints) return;
+
+                EmitPolylineInteriorPins(plc, outDots, jointMode, minKinkAngleDeg);
 
                 if (plc.IsClosed && plc.PointCount >= 3)
                 {
@@ -373,8 +410,8 @@ namespace CADacombs.Commands.Modeling.Curves
                     {
                         ProcessJoinPin(
                             lastLine, lastLine.Domain.T1, firstLine, firstLine.Domain.T0,
-                            outDots, pinMode, targetLevel, minKinkAngleDeg,
-                            distTol, g1AngTolDeg, g2PlusAngTolDeg, vectMagTolPct);
+                            outDots, jointMode, targetLevel, minKinkAngleDeg,
+                            distTol, jointG1AngTolDeg, g2PlusAngTolDeg, vectMagTolPct);
                     }
                 }
                 return;
@@ -383,32 +420,35 @@ namespace CADacombs.Commands.Modeling.Curves
             if (crv is PolyCurve pc)
             {
                 int count = pc.SegmentCount;
-                for (int i = 1; i < count; i++)
+                if (showJoints)
                 {
-                    Curve segB = pc.SegmentCurve(i - 1);
-                    Curve segA = pc.SegmentCurve(i);
-                    ProcessJoinPin(
-                        segB, segB.Domain.T1, segA, segA.Domain.T0,
-                        outDots, pinMode, targetLevel, minKinkAngleDeg,
-                        distTol, g1AngTolDeg, g2PlusAngTolDeg, vectMagTolPct);
-                }
+                    for (int i = 1; i < count; i++)
+                    {
+                        Curve segB = pc.SegmentCurve(i - 1);
+                        Curve segA = pc.SegmentCurve(i);
+                        ProcessJoinPin(
+                            segB, segB.Domain.T1, segA, segA.Domain.T0,
+                            outDots, jointMode, targetLevel, minKinkAngleDeg,
+                            distTol, jointG1AngTolDeg, g2PlusAngTolDeg, vectMagTolPct);
+                    }
 
-                if (pc.IsClosed && count >= 2)
-                {
-                    Curve lastSeg = pc.SegmentCurve(count - 1);
-                    Curve firstSeg = pc.SegmentCurve(0);
-                    ProcessJoinPin(
-                        lastSeg, lastSeg.Domain.T1, firstSeg, firstSeg.Domain.T0,
-                        outDots, pinMode, targetLevel, minKinkAngleDeg,
-                        distTol, g1AngTolDeg, g2PlusAngTolDeg, vectMagTolPct);
-                }
-                else if (pc.IsClosed && count == 1)
-                {
-                    Curve onlySeg = pc.SegmentCurve(0);
-                    ProcessJoinPin(
-                        onlySeg, onlySeg.Domain.T1, onlySeg, onlySeg.Domain.T0,
-                        outDots, pinMode, targetLevel, minKinkAngleDeg,
-                        distTol, g1AngTolDeg, g2PlusAngTolDeg, vectMagTolPct);
+                    if (pc.IsClosed && count >= 2)
+                    {
+                        Curve lastSeg = pc.SegmentCurve(count - 1);
+                        Curve firstSeg = pc.SegmentCurve(0);
+                        ProcessJoinPin(
+                            lastSeg, lastSeg.Domain.T1, firstSeg, firstSeg.Domain.T0,
+                            outDots, jointMode, targetLevel, minKinkAngleDeg,
+                            distTol, jointG1AngTolDeg, g2PlusAngTolDeg, vectMagTolPct);
+                    }
+                    else if (pc.IsClosed && count == 1)
+                    {
+                        Curve onlySeg = pc.SegmentCurve(0);
+                        ProcessJoinPin(
+                            onlySeg, onlySeg.Domain.T1, onlySeg, onlySeg.Domain.T0,
+                            outDots, jointMode, targetLevel, minKinkAngleDeg,
+                            distTol, jointG1AngTolDeg, g2PlusAngTolDeg, vectMagTolPct);
+                    }
                 }
 
                 for (int i = 0; i < count; i++)
@@ -416,28 +456,32 @@ namespace CADacombs.Commands.Modeling.Curves
                     Curve seg = pc.SegmentCurve(i);
                     if (seg is PolylineCurve subPlc)
                     {
-                        EmitPolylineInteriorPins(subPlc, outDots, pinMode, minKinkAngleDeg);
+                        if (showJoints)
+                            EmitPolylineInteriorPins(subPlc, outDots, jointMode, minKinkAngleDeg);
                     }
-                    else
+                    else if (showInternalKnots)
                     {
                         EvaluateInnerKnotPins(
-                            seg, outDots, pinMode, targetLevel, minKinkAngleDeg,
-                            distTol, g1AngTolDeg, g2PlusAngTolDeg, vectMagTolPct);
+                            seg, outDots, knotMode, targetLevel, minKinkAngleDeg,
+                            distTol, knotG1AngTolDeg, g2PlusAngTolDeg, vectMagTolPct);
                     }
                 }
                 return;
             }
 
-            EvaluateInnerKnotPins(
-                crv, outDots, pinMode, targetLevel, minKinkAngleDeg,
-                distTol, g1AngTolDeg, g2PlusAngTolDeg, vectMagTolPct);
+            if (showInternalKnots)
+            {
+                EvaluateInnerKnotPins(
+                    crv, outDots, knotMode, targetLevel, minKinkAngleDeg,
+                    distTol, knotG1AngTolDeg, g2PlusAngTolDeg, vectMagTolPct);
+            }
 
-            if (crv.IsClosed)
+            if (showJoints && crv.IsClosed)
             {
                 ProcessJoinPin(
                     crv, crv.Domain.Max, crv, crv.Domain.Min,
-                    outDots, pinMode, targetLevel, minKinkAngleDeg,
-                    distTol, g1AngTolDeg, g2PlusAngTolDeg, vectMagTolPct);
+                    outDots, jointMode, targetLevel, minKinkAngleDeg,
+                    distTol, jointG1AngTolDeg, g2PlusAngTolDeg, vectMagTolPct);
             }
         }
 
@@ -547,6 +591,16 @@ namespace CADacombs.Commands.Modeling.Curves
                     vB, vA, distTol, g1AngTolDeg, g2PlusAngTolDeg, vectMagTolPct);
 
                 int achieved = !gLevel.HasValue ? -1 : gLevel.Value;
+                if (ReferenceEquals(cB, cA) && !vB.Tangent.IsTiny() && !vA.Tangent.IsTiny() &&
+                    Math.Abs(tB - tA) <= 1e-12 * Math.Max(1.0, Math.Abs(tB)))
+                {
+                    int floorLvl = GetInteriorKnotParametricFloor(ncB, tB);
+                    if (floorLvl > achieved)
+                    {
+                        achieved = floorLvl;
+                        gLevel = floorLvl;
+                    }
+                }
                 if (pinMode == ContinuityPinMode.UnmetOrFallback)
                 {
                     if (achieved >= targetLevel)
@@ -570,6 +624,19 @@ namespace CADacombs.Commands.Modeling.Curves
                 if (ownsB) ncB.Dispose();
                 if (ownsA) ncA.Dispose();
             }
+        }
+
+        internal static int GetInteriorKnotParametricFloor(NurbsCurve nc, double t)
+        {
+            if (nc == null) return -1;
+            double tTol = 1e-12 * Math.Max(1.0, Math.Abs(t));
+            int mult = 0;
+            for (int i = nc.Degree; i < nc.Knots.Count - nc.Degree; i++)
+            {
+                if (Math.Abs(nc.Knots[i] - t) <= tTol)
+                    mult++;
+            }
+            return mult > 0 ? Math.Min(3, Math.Max(0, nc.Degree - mult)) : -1;
         }
 
         private static void AddDotRecord(List<(Point3d, string, Color)> outDots, Point3d pt, string label)
@@ -698,6 +765,8 @@ namespace CADacombs.Commands.Modeling.Curves
             set => _jointPinMode = value;
         }
 
+        public bool ShowInternalKnotDots { get; set; } = true;
+
         public bool ShowContinuity
         {
             get => _jointPinMode != ContinuityPinMode.Off;
@@ -755,11 +824,12 @@ namespace CADacombs.Commands.Modeling.Curves
                 DrawCurveRecursive(e, previewCurve);
             }
 
-            if (_jointPinMode != ContinuityPinMode.Off)
+            if (_jointPinMode != ContinuityPinMode.Off || ShowInternalKnotDots)
             {
-                var previewDots = CurvePreviewOverlayHelper.CollectContinuityPins(
+                var previewDots = CurvePreviewOverlayHelper.CollectContinuityDots(
                     PreviewCurves, _jointPinMode, TargetContinuityLevel, MinKinkAngleDeg,
-                    _distTol, _g1AngleTolDeg, _g2PlusAngleTolDeg, _vectMagTolPct);
+                    _distTol, _g1AngleTolDeg, _g2PlusAngleTolDeg, _vectMagTolPct,
+                    ShowInternalKnotDots, filterInternalKnotsByMode: false);
 
                 foreach (var dot in previewDots)
                 {

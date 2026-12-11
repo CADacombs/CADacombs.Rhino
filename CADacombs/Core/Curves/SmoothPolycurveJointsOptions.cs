@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using Eto.Drawing;
 using Rhino;
 
@@ -55,6 +55,7 @@ namespace CADacombs.Core.Curves
 
         // Viewport diagnostic overlay options (0 = All, 1 = Unmet / fallback, 2 = Off)
         public static int JointPinMode { get; set; } = 0;
+        public static bool ShowInternalKnotDots { get; set; } = true;
         public static bool ShowMaxDevCallout { get; set; } = true;
         public static bool ShowControlPolygons { get; set; } = true;
 
@@ -164,6 +165,7 @@ namespace CADacombs.Core.Curves
             PreviewThickness = 5;
             AutoPreviewTimeout = 3;
             JointPinMode = 0;
+            ShowInternalKnotDots = true;
             ShowMaxDevCallout = true;
             ShowControlPolygons = true;
 
@@ -220,6 +222,7 @@ namespace CADacombs.Core.Curves
             PreviewThickness = Math.Max(1, Math.Min(100, settings.GetInteger("SmoothJoints_PreviewThickness", PreviewThickness)));
             AutoPreviewTimeout = Math.Max(1, Math.Min(60, settings.GetInteger("SmoothJoints_AutoPreviewTimeout", AutoPreviewTimeout)));
             JointPinMode = Math.Max(0, Math.Min(2, settings.GetInteger("SmoothJoints_JointPinMode", JointPinMode)));
+            ShowInternalKnotDots = settings.GetBool("SmoothJoints_ShowInternalKnotDots", ShowInternalKnotDots);
             ShowMaxDevCallout = settings.GetBool("SmoothJoints_ShowMaxDevCallout", ShowMaxDevCallout);
             ShowControlPolygons = settings.GetBool("SmoothJoints_ShowControlPolygons", ShowControlPolygons);
 
@@ -261,6 +264,7 @@ namespace CADacombs.Core.Curves
             settings.SetInteger("SmoothJoints_PreviewThickness", PreviewThickness);
             settings.SetInteger("SmoothJoints_AutoPreviewTimeout", AutoPreviewTimeout);
             settings.SetInteger("SmoothJoints_JointPinMode", JointPinMode);
+            settings.SetBool("SmoothJoints_ShowInternalKnotDots", ShowInternalKnotDots);
             settings.SetBool("SmoothJoints_ShowMaxDevCallout", ShowMaxDevCallout);
             settings.SetBool("SmoothJoints_ShowControlPolygons", ShowControlPolygons);
 

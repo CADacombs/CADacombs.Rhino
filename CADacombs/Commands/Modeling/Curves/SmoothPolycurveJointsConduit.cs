@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using Rhino;
@@ -21,6 +21,8 @@ namespace CADacombs.Commands.Modeling.Curves
             get => _jointPinMode;
             set => _jointPinMode = value;
         }
+
+        public bool ShowInternalKnotDots { get; set; } = true;
 
         public bool ShowContinuity
         {
@@ -79,11 +81,12 @@ namespace CADacombs.Commands.Modeling.Curves
                 DrawCurveRecursive(e, previewCurve);
             }
 
-            if (_jointPinMode != ContinuityPinMode.Off)
+            if (_jointPinMode != ContinuityPinMode.Off || ShowInternalKnotDots)
             {
-                var previewDots = CurvePreviewOverlayHelper.CollectContinuityPins(
+                var previewDots = CurvePreviewOverlayHelper.CollectContinuityDots(
                     PreviewCurves, _jointPinMode, TargetContinuityLevel, MinKinkAngleDeg,
-                    _distTol, _g1AngleTolDeg, _g2PlusAngleTolDeg, _vectMagTolPct);
+                    _distTol, _g1AngleTolDeg, _g2PlusAngleTolDeg, _vectMagTolPct,
+                    ShowInternalKnotDots, filterInternalKnotsByMode: false);
 
                 foreach (var dot in previewDots)
                 {

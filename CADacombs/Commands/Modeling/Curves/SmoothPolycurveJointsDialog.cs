@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
@@ -62,6 +62,7 @@ namespace CADacombs.Commands.Modeling.Curves
         private Expander _expDiagnostics;
         private Control _diagContent;
         private DropDown _ddJointPins;
+        private CheckBox _chkInternalKnotDots;
         private CheckBox _chkShowMaxDevCallout;
         private CheckBox _chkShowControlPolygons;
         private Button _btnReport;
@@ -364,6 +365,9 @@ namespace CADacombs.Commands.Modeling.Curves
                 _conduit.JointPinMode = (ContinuityPinMode)pinIdx;
             }
 
+            if (_chkInternalKnotDots != null)
+                _conduit.ShowInternalKnotDots = _chkInternalKnotDots.Checked ?? true;
+
             if (_chkShowControlPolygons != null)
                 _conduit.ShowControlPolygon = _chkShowControlPolygons.Checked ?? true;
 
@@ -611,13 +615,21 @@ namespace CADacombs.Commands.Modeling.Curves
             // --- GROUP 3: DIAGNOSTICS & VIEWPORT OVERLAYS ---
             _ddJointPins = new DropDown
             {
-                ToolTip = "Filter joint continuity badges in the viewport (Unmet / fallback hides intentional sharp corners and joints that reached target continuity)."
+                ToolTip = "Filter true-joint continuity dots in the viewport (Unmet / fallback hides intentional sharp corners and joints that reached target continuity)."
             };
             _ddJointPins.Items.Add("All");
             _ddJointPins.Items.Add("Unmet / fallback");
             _ddJointPins.Items.Add("Off");
             _ddJointPins.SelectedIndex = Math.Max(0, Math.Min(2, SmoothCrvJointsOptions.JointPinMode));
             _ddJointPins.SelectedIndexChanged += OnOverlaySettingChanged;
+
+            _chkInternalKnotDots = new CheckBox
+            {
+                Text = "Internal knots",
+                Checked = SmoothCrvJointsOptions.ShowInternalKnotDots,
+                ToolTip = "Show continuity dots at internal knots of multi-span NURBS segments."
+            };
+            _chkInternalKnotDots.CheckedChanged += OnOverlaySettingChanged;
 
             _chkShowMaxDevCallout = new CheckBox
             {
@@ -887,15 +899,28 @@ namespace CADacombs.Commands.Modeling.Curves
             };
 
             // 3c. Diagnostics
-            var jointPinsRow = new TableLayout
+            var jointDotsRow = new TableLayout
             {
                 Spacing = new Size(6, 0),
+                Padding = new Padding(14, 0, 1, 0),
                 Rows =
                 {
                     new TableRow(
-                        new TableCell(new Label { Text = "Joint pins", VerticalAlignment = VerticalAlignment.Center }, false),
+                        new TableCell(new Label { Text = "Joint", VerticalAlignment = VerticalAlignment.Center }, false),
                         new TableCell(_ddJointPins, true)
                     )
+                }
+            };
+
+            var continuityDotsBlock = new StackLayout
+            {
+                Spacing = 4,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Items =
+                {
+                    new Label { Text = "Continuity dots" },
+                    jointDotsRow,
+                    new Panel { Padding = new Padding(14, 0, 0, 0), Content = _chkInternalKnotDots }
                 }
             };
 
@@ -917,9 +942,11 @@ namespace CADacombs.Commands.Modeling.Curves
             {
                 Padding = new Padding(0, 3, 2, 4),
                 Spacing = 4,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
                 Items =
                 {
-                    jointPinsRow,
+                    continuityDotsBlock,
+                    CreateCenteredHairline(),
                     _chkShowMaxDevCallout,
                     _chkShowControlPolygons,
                     CreateCenteredHairline(),
@@ -1210,6 +1237,7 @@ namespace CADacombs.Commands.Modeling.Curves
         {
             if (_isSuppressingOptionEvents) return;
             SmoothCrvJointsOptions.JointPinMode = Math.Max(0, Math.Min(2, _ddJointPins.SelectedIndex));
+            SmoothCrvJointsOptions.ShowInternalKnotDots = _chkInternalKnotDots.Checked ?? true;
             SmoothCrvJointsOptions.ShowMaxDevCallout = _chkShowMaxDevCallout.Checked ?? true;
             SmoothCrvJointsOptions.ShowControlPolygons = _chkShowControlPolygons.Checked ?? true;
             SyncConduitSettings();
@@ -1292,6 +1320,7 @@ namespace CADacombs.Commands.Modeling.Curves
                 _txtPreviewTimeout.BackgroundColor = Colors.White;
 
                 _ddJointPins.SelectedIndex = Math.Max(0, Math.Min(2, SmoothCrvJointsOptions.JointPinMode));
+                _chkInternalKnotDots.Checked = SmoothCrvJointsOptions.ShowInternalKnotDots;
                 _chkShowMaxDevCallout.Checked = SmoothCrvJointsOptions.ShowMaxDevCallout;
                 _chkShowControlPolygons.Checked = SmoothCrvJointsOptions.ShowControlPolygons;
 
@@ -2111,7 +2140,7 @@ namespace CADacombs.Commands.Modeling.Curves
             sb.AppendLine($"More     : Incr={incrNames[incrIdx]} | RejectInflections={OnOff(_chkPreventInflections)} | PreserveKnotCont={OnOff(_chkPreserveInternalCont)} (thru {(_rbIntG3.Checked ? "G3" : "G2")})");
             string[] pinModeNames = { "All", "UnmetFallback", "Off" };
             sb.AppendLine($"           SkipAtCont={OnOff(_chkSkipAtCont)} (Pos={_txtPosTol.Text}, Ang={_txtAngleTol.Text} deg, Curv={_txtCurvTol.Text}%) | Clipboard={OnOff(_chkReportToClipboard)} | DebugLog={OnOff(_chkDebug)}");
-            sb.AppendLine($"Overlays : JointPins={SafeName(pinModeNames, _ddJointPins.SelectedIndex)} | MaxDevCallout={OnOff(_chkShowMaxDevCallout)} | CtrlPolygons={OnOff(_chkShowControlPolygons)}");
+            sb.AppendLine($"Overlays : ContinuityDots=Joint:{SafeName(pinModeNames, _ddJointPins.SelectedIndex)},InternalKnots:{OnOff(_chkInternalKnotDots)} | MaxDevCallout={OnOff(_chkShowMaxDevCallout)} | CtrlPolygons={OnOff(_chkShowControlPolygons)}");
             string maxLocNote = _activeMaxDevCallout.IsValid
                 ? $" | MaxDevAt=Crv#{_activeMaxDevCallout.CurveIndex + 1} ({_activeMaxDevCallout.PreviewPoint.X:F3},{_activeMaxDevCallout.PreviewPoint.Y:F3},{_activeMaxDevCallout.PreviewPoint.Z:F3})"
                 : string.Empty;
@@ -2121,6 +2150,9 @@ namespace CADacombs.Commands.Modeling.Curves
             if (_lastInJoints != null && _lastOutJoints != null)
             {
                 sb.AppendLine($"  Joints : {JointStats.FormatDeltaSummary(_lastInJoints, _lastOutJoints)}");
+                string knotSummary = JointStats.FormatInternalKnotDeltaSummary(_lastInJoints, _lastOutJoints);
+                if (!string.IsNullOrEmpty(knotSummary))
+                    sb.AppendLine($"  Knots  : {knotSummary}");
             }
 
             if (_lastInStats != null && _lastOutStats != null)
@@ -2188,6 +2220,7 @@ namespace CADacombs.Commands.Modeling.Curves
             SmoothCrvJointsOptions.PreviewThickness = GetPreviewThickness();
             SmoothCrvJointsOptions.AutoPreviewTimeout = GetPreviewTimeoutSec();
             SmoothCrvJointsOptions.JointPinMode = Math.Max(0, Math.Min(2, _ddJointPins.SelectedIndex));
+            SmoothCrvJointsOptions.ShowInternalKnotDots = _chkInternalKnotDots.Checked ?? true;
             SmoothCrvJointsOptions.ShowMaxDevCallout = _chkShowMaxDevCallout.Checked ?? true;
             SmoothCrvJointsOptions.ShowControlPolygons = _chkShowControlPolygons.Checked ?? true;
 

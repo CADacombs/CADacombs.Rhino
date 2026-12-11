@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using Eto.Drawing;
@@ -21,6 +21,8 @@ namespace CADacombs.Core.Curves
 
         // 0 = Simpler curve types, 1 = Joint continuity
         public static int PriorityMode { get; set; } = 0;
+        // Soft-reserve % (5..95) of MaxDistDev for the priority stage when both conversions and smoothing are enabled
+        public static int PriorityBudgetPct { get; set; } = 75;
 
         // Bezier target degrees: 2 through 7 (plus optional MatchInputDegree)
         public static List<int> TargetDegrees { get; set; } = new List<int> { 2, 3, 5 };
@@ -71,10 +73,12 @@ namespace CADacombs.Core.Curves
         public static bool DuplicateAttributes { get; set; } = true;
 
         public static int PreviewThickness { get; set; } = 5;
-        public static int AutoPreviewTimeout { get; set; } = 3;
+        // Solve timeout in seconds (0 = no limit, default 10)
+        public static int AutoPreviewTimeout { get; set; } = 10;
 
         // Viewport diagnostic overlay options (0 = All, 1 = Unmet / fallback, 2 = Off)
         public static int JointPinMode { get; set; } = 0;
+        public static bool ShowInternalKnotDots { get; set; } = true;
         public static bool ShowMaxDevCallout { get; set; } = true;
         public static bool ShowControlPolygons { get; set; } = true;
 
@@ -155,6 +159,7 @@ namespace CADacombs.Core.Curves
             MinSegmentLength = GetDefaultMinSegLength(active);
 
             PriorityMode = 0;
+            PriorityBudgetPct = 75;
 
             TargetDegrees = new List<int> { 2, 3, 5 };
             BezierMatchInputDegree = false;
@@ -190,8 +195,9 @@ namespace CADacombs.Core.Curves
             DuplicateAttributes = true;
 
             PreviewThickness = 5;
-            AutoPreviewTimeout = 3;
+            AutoPreviewTimeout = 10;
             JointPinMode = 0;
+            ShowInternalKnotDots = true;
             ShowMaxDevCallout = true;
             ShowControlPolygons = true;
 
@@ -230,6 +236,7 @@ namespace CADacombs.Core.Curves
             MinSegmentLength = settings.GetDouble("SimpCrv_MinSegLen", MinSegmentLength);
 
             PriorityMode = Math.Max(0, Math.Min(1, settings.GetInteger("SimpCrv_PriorityMode", PriorityMode)));
+            PriorityBudgetPct = Math.Max(5, Math.Min(95, settings.GetInteger("SimpCrv_PriorityBudgetPct", PriorityBudgetPct)));
 
             string bezCsv = settings.GetString("SimpCrv_TargetDegrees", string.Join(",", TargetDegrees));
             TargetDegrees = ParseDegreeList(bezCsv, 2, 7, new List<int> { 2, 3, 5 });
@@ -268,8 +275,9 @@ namespace CADacombs.Core.Curves
             DuplicateAttributes = settings.GetBool("SimpCrv_DuplicateAttributes", DuplicateAttributes);
 
             PreviewThickness = Math.Max(1, Math.Min(100, settings.GetInteger("SimpCrv_PreviewThickness", PreviewThickness)));
-            AutoPreviewTimeout = Math.Max(1, Math.Min(60, settings.GetInteger("SimpCrv_AutoPreviewTimeout", AutoPreviewTimeout)));
+            AutoPreviewTimeout = Math.Max(0, Math.Min(300, settings.GetInteger("SimpCrv_AutoPreviewTimeout", AutoPreviewTimeout)));
             JointPinMode = Math.Max(0, Math.Min(2, settings.GetInteger("SimpCrv_JointPinMode", JointPinMode)));
+            ShowInternalKnotDots = settings.GetBool("SimpCrv_ShowInternalKnotDots", ShowInternalKnotDots);
             ShowMaxDevCallout = settings.GetBool("SimpCrv_ShowMaxDevCallout", ShowMaxDevCallout);
             ShowControlPolygons = settings.GetBool("SimpCrv_ShowControlPolygons", ShowControlPolygons);
 
@@ -290,6 +298,7 @@ namespace CADacombs.Core.Curves
             settings.SetDouble("SimpCrv_MinSegLen", MinSegmentLength);
 
             settings.SetInteger("SimpCrv_PriorityMode", PriorityMode);
+            settings.SetInteger("SimpCrv_PriorityBudgetPct", PriorityBudgetPct);
 
             settings.SetString("SimpCrv_TargetDegrees", string.Join(",", TargetDegrees.Where(d => d >= 2 && d <= 7).Distinct().OrderBy(d => d)));
             settings.SetBool("SimpCrv_BezierMatchInputDeg", BezierMatchInputDegree);
@@ -328,6 +337,7 @@ namespace CADacombs.Core.Curves
             settings.SetInteger("SimpCrv_PreviewThickness", PreviewThickness);
             settings.SetInteger("SimpCrv_AutoPreviewTimeout", AutoPreviewTimeout);
             settings.SetInteger("SimpCrv_JointPinMode", JointPinMode);
+            settings.SetBool("SimpCrv_ShowInternalKnotDots", ShowInternalKnotDots);
             settings.SetBool("SimpCrv_ShowMaxDevCallout", ShowMaxDevCallout);
             settings.SetBool("SimpCrv_ShowControlPolygons", ShowControlPolygons);
 

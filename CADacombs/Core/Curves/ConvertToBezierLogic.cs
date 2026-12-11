@@ -287,8 +287,17 @@ namespace CADacombs.Core.Curves
                             continue;
                     }
 
+                    bool preferFairCvs = limitDev && activeDevTol < double.MaxValue &&
+                                         (preserveEnds == KnotRemovalUtils.PreserveEndType.Curvature || preserveEndG3);
+                    double fairCandDevLimit = activeDevTol;
+                    if (preferFairCvs)
+                    {
+                        double refLen = Math.Max(evalRef.GetLength(), RhinoMath.ZeroTolerance);
+                        fairCandDevLimit = activeDevTol >= 0.05 * refLen ? activeDevTol : 0.50 * activeDevTol;
+                    }
                     NurbsCurve bestAtDeg = null;
                     double bestAtDegDev = double.MaxValue;
+                    double bestAtDegUnfair = double.MaxValue;
                     string bestAtDegLog = "";
 
                     void ConsiderDegreeCandidate(NurbsCurve cand, double candDev, string candLog)
@@ -297,11 +306,26 @@ namespace CADacombs.Core.Curves
 
                         if (candDev <= activeDevTol)
                         {
-                            if (candDev < bestAtDegDev)
+                            double candUnfair = preferFairCvs ? ComputeBezierCvUnfairness(cand) : 1.0;
+                            bool candFairOk = preferFairCvs && candDev <= fairCandDevLimit;
+                            bool bestFairOk = preferFairCvs && bestAtDegDev <= fairCandDevLimit;
+                            bool accept;
+                            if (bestAtDeg == null)
+                                accept = true;
+                            else if (candFairOk && bestFairOk)
+                                accept = candUnfair < bestAtDegUnfair - 0.10 ||
+                                         (Math.Abs(candUnfair - bestAtDegUnfair) <= 0.10 && candDev < bestAtDegDev);
+                            else if (candFairOk != bestFairOk)
+                                accept = candFairOk;
+                            else
+                                accept = candDev < bestAtDegDev;
+
+                            if (accept)
                             {
                                 bestAtDeg?.Dispose();
                                 bestAtDeg = cand;
                                 bestAtDegDev = candDev;
+                                bestAtDegUnfair = candUnfair;
                                 bestAtDegLog = candLog;
                             }
                             else
@@ -369,8 +393,11 @@ namespace CADacombs.Core.Curves
                                     krCand, krDev,
                                     $"Knot removal deg {deg} succeeded in {sw.ElapsedMilliseconds - t0}ms. Dev: {krDev:E3}");
 
-                                if (bestAtDeg != null && limitDev && bestAtDegDev <= Math.Max(1e-7, 0.02 * activeDevTol))
+                                if (bestAtDeg != null && limitDev && bestAtDegDev <= Math.Max(1e-7, 0.02 * activeDevTol) &&
+                                    (!preferFairCvs || bestAtDegUnfair <= 1.35))
+                                {
                                     exactKnotCollapse = true;
+                                }
                             }
 
                             if (isNewInst)
@@ -1370,7 +1397,7 @@ namespace CADacombs.Core.Curves
             var coarseGrid = new Point3d[coarseN];
             var basisRow = new double[deg + 1];
 
-            Point3d[] SolveLinearDofs(double a0, double a1, double[] uVec)
+            Point3d[] SolveLinearDofs(double a0, double a1, double[] uVec, double maxBetaRatio = double.MaxValue)
             {
                 var cBase = new Point3d[deg + 1];
                 cBase[0] = p0;
@@ -1379,6 +1406,9 @@ namespace CADacombs.Core.Curves
                 cBase[deg] = pd;
                 cBase[deg - 1] = pd - (a1 * t1);
                 cBase[deg - 2] = pd - ((2.0 * a1) * t1) + ((curvScale * a1 * a1) * k1);
+
+                if (maxBetaRatio <= 1e-9 && nInt == 0)
+                    return cBase;
 
                 var ata = new double[nVars, nVars];
                 var atb = new double[nVars];
@@ -1456,11 +1486,20 @@ namespace CADacombs.Core.Curves
                 if (sol == null)
                     return null;
 
-                // Prevent C2 / C_{d-2} tangential acceleration from folding backward behind P0 / Pd while allowing S-curve reach
+                // Prevent C2 / C_{d-2} from folding backward past C1 / C_{d-1} (enforce L12 >= 0.25 * L01) while allowing S-curve reach
                 double maxBeta0 = Math.Max(4.0 * a0, 0.85 * arcLen - 2.0 * a0);
                 double maxBeta1 = Math.Max(4.0 * a1, 0.85 * arcLen - 2.0 * a1);
-                double beta0 = Math.Max(-1.6 * a0, Math.Min(maxBeta0, sol[0]));
-                double beta1 = Math.Max(-1.6 * a1, Math.Min(maxBeta1, sol[1]));
+                double minBeta0 = -0.75 * a0;
+                double minBeta1 = -0.75 * a1;
+                if (maxBetaRatio < 1e9)
+                {
+                    maxBeta0 = Math.Min(maxBeta0, maxBetaRatio * a0);
+                    maxBeta1 = Math.Min(maxBeta1, maxBetaRatio * a1);
+                    minBeta0 = Math.Max(minBeta0, -(maxBetaRatio / (1.0 + maxBetaRatio)) * a0);
+                    minBeta1 = Math.Max(minBeta1, -(maxBetaRatio / (1.0 + maxBetaRatio)) * a1);
+                }
+                double beta0 = Math.Max(minBeta0, Math.Min(maxBeta0, sol[0]));
+                double beta1 = Math.Max(minBeta1, Math.Min(maxBeta1, sol[1]));
                 bool betaClamped = (Math.Abs(beta0 - sol[0]) > 1e-12) || (Math.Abs(beta1 - sol[1]) > 1e-12);
 
                 var cOut = new Point3d[deg + 1];
@@ -1652,8 +1691,8 @@ namespace CADacombs.Core.Curves
                 return (fwdMax, biMax);
             }
 
-            // Stage 1: Evaluate 3 natural handle-speed seeds (parametric chain-rule, arc-length, and chord)
-            double minHandle = Math.Max(1e-5 * chordDist, RhinoMath.ZeroTolerance);
+            // Stage 1: Evaluate natural handle-speed seeds with anti-stacking floor (>= 3% of average leg)
+            double minHandle = Math.Max(0.03 * arcLen / deg, Math.Max(1e-4 * chordDist, RhinoMath.ZeroTolerance));
             double maxHandle = 3.0 * arcLen / deg;
             double a0Param = Math.Max(0.02 * chordDist / deg, Math.Min(maxHandle, d1Start.Length * dom.Length / deg));
             double a1Param = Math.Max(0.02 * chordDist / deg, Math.Min(maxHandle, d1End.Length * dom.Length / deg));
@@ -1752,6 +1791,102 @@ namespace CADacombs.Core.Curves
                 {
                     minDev = bestFwdLb;
                     return null;
+                }
+            }
+
+            // Stage 3b: Tolerance-aware even CV spacing â€” cap fairness sacrifice to <= 50% of activeDevTol on tight/moderate
+            // tolerances (opening up to 95% only when activeDevTol is generous, >= 5% of arcLen).
+            double fairFrac = activeDevTol >= 0.05 * arcLen ? 0.95 : 0.50;
+            double fairDevLimit = Math.Min(0.96 * activeDevTol, fairFrac * activeDevTol);
+            if (activeDevTol < double.MaxValue && bestBiDev < 0.90 * fairDevLimit)
+            {
+                double origUnfair = ComputeControlPolygonUnfairness(bestCvs);
+                if (origUnfair > 1.35)
+                {
+                    double angTolFair = Math.Max(0.1 * docAngRad, 1e-6);
+                    double curvTolFair = Math.Max(0.1 * docRelTol, 1e-6);
+                    double[] fairAlphas = { 0.0, 0.35, 0.8, 1.5, 2.5, 4.0 };
+                    var fairSeeds = new (double A0, double A1, double[] InitU)[]
+                    {
+                        (aArc, aArc, uChord),
+                        (Math.Max(minHandle, 0.85 * aArc), Math.Max(minHandle, 0.85 * aArc), uSCurve),
+                        (Math.Max(minHandle, 0.45 * aArc), Math.Max(minHandle, 0.45 * aArc), uSCurve),
+                        (Math.Max(minHandle, 0.22 * aArc), Math.Max(minHandle, 0.22 * aArc), uSCurve)
+                    };
+                    var fairBestU = new double[nInner];
+
+                    for (int ai = 0; ai < fairAlphas.Length; ai++)
+                    {
+                        double alpha = fairAlphas[ai];
+                        Point3d[] fCvs = null;
+                        double fBiDev = double.MaxValue;
+                        double fa0 = aArc, fa1 = aArc;
+
+                        for (int s = 0; s < fairSeeds.Length; s++)
+                        {
+                            Array.Copy(fairSeeds[s].InitU, workU, nInner);
+                            Point3d[] cTry = null;
+                            (double FwdLowerBound, double BiDev) fm = (double.MaxValue, double.MaxValue);
+                            for (int it = 0; it < 3; it++)
+                            {
+                                cTry = SolveLinearDofs(fairSeeds[s].A0, fairSeeds[s].A1, workU, alpha);
+                                if (cTry == null) break;
+                                fm = ProjectAndMeasure(cTry, workU);
+                            }
+                            if (cTry != null && fm.BiDev < fBiDev)
+                            {
+                                fCvs = cTry; fBiDev = fm.BiDev;
+                                fa0 = fairSeeds[s].A0; fa1 = fairSeeds[s].A1;
+                                Array.Copy(workU, fairBestU, nInner);
+                            }
+                        }
+
+                        if (fCvs == null) continue;
+
+                        double fStep = 0.14 * Math.Max(fa0, fa1);
+                        for (int iter = 0; iter < 10; iter++)
+                        {
+                            bool imp = false;
+                            for (int d = 0; d < 8; d++)
+                            {
+                                double na0 = fa0 + dA0[d] * fStep;
+                                double na1 = fa1 + dA1[d] * fStep;
+                                if (na0 <= minHandle || na1 <= minHandle || na0 > maxHandle * 2.0 || na1 > maxHandle * 2.0)
+                                    continue;
+                                Point3d[] cTry = SolveLinearDofs(na0, na1, fairBestU, alpha);
+                                if (cTry == null) continue;
+                                var fm = ProjectAndMeasure(cTry, workU);
+                                if (fm.BiDev < fBiDev - 1e-10)
+                                {
+                                    fCvs = cTry; fBiDev = fm.BiDev; fa0 = na0; fa1 = na1;
+                                    Array.Copy(workU, fairBestU, nInner);
+                                    imp = true; break;
+                                }
+                            }
+                            if (!imp)
+                            {
+                                fStep *= 0.5;
+                                if (fStep < 1e-4 * chordDist) break;
+                            }
+                        }
+
+                        if (fBiDev <= fairDevLimit && ComputeControlPolygonUnfairness(fCvs) < origUnfair - 0.10)
+                        {
+                            NurbsCurve fairCurve = NurbsCurve.Create(false, deg, fCvs);
+                            if (fairCurve != null && fairCurve.IsValid && fairCurve.SpanCount == 1 &&
+                                Vector3d.VectorAngle(crvIn.TangentAtStart, fairCurve.TangentAtStart) <= angTolFair &&
+                                Vector3d.VectorAngle(crvIn.TangentAtEnd, fairCurve.TangentAtEnd) <= angTolFair &&
+                                CurvatureMatches(k0Raw, fairCurve.CurvatureAt(fairCurve.Domain.T0), curvTolFair) &&
+                                CurvatureMatches(k1Raw, fairCurve.CurvatureAt(fairCurve.Domain.T1), curvTolFair) &&
+                                Curve.GetDistancesBetweenCurves(sampleSource, fairCurve, distTol, out double fairDev, out _, out _, out _, out _, out _) &&
+                                fairDev <= fairDevLimit)
+                            {
+                                minDev = fairDev;
+                                return fairCurve;
+                            }
+                            fairCurve?.Dispose();
+                        }
+                    }
                 }
             }
 
@@ -1870,7 +2005,7 @@ namespace CADacombs.Core.Curves
             var coarseGrid = new Point3d[coarseN];
             var basisRow = new double[deg + 1];
 
-            Point3d[] SolveG3LinearDofs(double a0, double a1, double[] uVec)
+            Point3d[] SolveG3LinearDofs(double a0, double a1, double[] uVec, double maxBetaRatio = double.MaxValue)
             {
                 var cBase = new Point3d[deg + 1];
                 cBase[0] = p0;
@@ -1882,6 +2017,9 @@ namespace CADacombs.Core.Curves
                 cBase[deg - 1] = pd + (a1 * t1Bwd);
                 cBase[deg - 2] = pd + ((2.0 * a1) * t1Bwd) + ((c2Scale * a1 * a1) * k1Bwd);
                 cBase[deg - 3] = pd + ((3.0 * a1) * t1Bwd) + ((c3KScale * a1 * a1) * k1Bwd) + ((c3JScale * a1 * a1 * a1) * j1pBwd);
+
+                if (maxBetaRatio <= 1e-9 && nInt == 0)
+                    return cBase;
 
                 Vector3d vBeta0_3 = (3.0 * t0) + ((vBetaKScale * a0) * k0);
                 Vector3d vBeta1_d3 = (3.0 * t1Bwd) + ((vBetaKScale * a1) * k1Bwd);
@@ -1966,15 +2104,39 @@ namespace CADacombs.Core.Curves
 
                 double maxBeta0 = Math.Max(5.0 * a0, 0.85 * arcLen - 2.0 * a0);
                 double maxBeta1 = Math.Max(5.0 * a1, 0.85 * arcLen - 2.0 * a1);
-                double beta0 = Math.Max(-1.75 * a0, Math.Min(maxBeta0, sol[0]));
-                double beta1 = Math.Max(-1.75 * a1, Math.Min(maxBeta1, sol[2]));
+                double minBeta0 = -0.75 * a0;
+                double minBeta1 = -0.75 * a1;
+                if (maxBetaRatio < 1e9)
+                {
+                    maxBeta0 = Math.Min(maxBeta0, maxBetaRatio * a0);
+                    maxBeta1 = Math.Min(maxBeta1, maxBetaRatio * a1);
+                    minBeta0 = Math.Max(minBeta0, -(maxBetaRatio / (1.0 + maxBetaRatio)) * a0);
+                    minBeta1 = Math.Max(minBeta1, -(maxBetaRatio / (1.0 + maxBetaRatio)) * a1);
+                }
+                double beta0 = Math.Max(minBeta0, Math.Min(maxBeta0, sol[0]));
+                double beta1 = Math.Max(minBeta1, Math.Min(maxBeta1, sol[2]));
 
-                double minEta0 = 0.25 * a0 - 3.0 * a0 - 3.0 * beta0;
+                double baseLeg12_0 = Math.Max(0.25 * a0, a0 + beta0);
+                double baseLeg12_1 = Math.Max(0.25 * a1, a1 + beta1);
+                double minEta0 = 0.25 * baseLeg12_0 - a0 - 2.0 * beta0;
                 double maxEta0 = Math.Max(6.0 * a0, 1.15 * arcLen - 3.0 * a0 - 3.0 * beta0);
-                double eta0 = Math.Max(minEta0, Math.Min(maxEta0, sol[1]));
-
-                double minEta1 = 0.25 * a1 - 3.0 * a1 - 3.0 * beta1;
+                if (minEta0 > maxEta0) minEta0 = maxEta0;
+                double minEta1 = 0.25 * baseLeg12_1 - a1 - 2.0 * beta1;
                 double maxEta1 = Math.Max(6.0 * a1, 1.15 * arcLen - 3.0 * a1 - 3.0 * beta1);
+                if (minEta1 > maxEta1) minEta1 = maxEta1;
+                if (maxBetaRatio < 1e9)
+                {
+                    double leg12_0 = Math.Max(0.1 * a0, a0 + beta0);
+                    minEta0 = Math.Max(minEta0, (leg12_0 / (1.0 + maxBetaRatio)) - a0 - 2.0 * beta0);
+                    maxEta0 = Math.Min(maxEta0, (leg12_0 * (1.0 + maxBetaRatio)) - a0 - 2.0 * beta0);
+                    if (minEta0 > maxEta0) minEta0 = maxEta0;
+
+                    double leg12_1 = Math.Max(0.1 * a1, a1 + beta1);
+                    minEta1 = Math.Max(minEta1, (leg12_1 / (1.0 + maxBetaRatio)) - a1 - 2.0 * beta1);
+                    maxEta1 = Math.Min(maxEta1, (leg12_1 * (1.0 + maxBetaRatio)) - a1 - 2.0 * beta1);
+                    if (minEta1 > maxEta1) minEta1 = maxEta1;
+                }
+                double eta0 = Math.Max(minEta0, Math.Min(maxEta0, sol[1]));
                 double eta1 = Math.Max(minEta1, Math.Min(maxEta1, sol[3]));
 
                 var cOut = new Point3d[deg + 1];
@@ -2115,7 +2277,7 @@ namespace CADacombs.Core.Curves
             double vStart = (derS != null && derS.Length > 1 && !derS[1].IsTiny()) ? derS[1].Length : arcLen;
             double vEnd = (derE != null && derE.Length > 1 && !derE[1].IsTiny()) ? derE[1].Length : arcLen;
 
-            double minHandle = Math.Max(1e-5 * chordDist, RhinoMath.ZeroTolerance);
+            double minHandle = Math.Max(0.03 * arcLen / deg, Math.Max(1e-4 * chordDist, RhinoMath.ZeroTolerance));
             double maxHandle = 3.0 * arcLen / deg;
             double a0Param = Math.Max(0.01 * chordDist / deg, Math.Min(maxHandle, vStart * dom.Length / deg));
             double a1Param = Math.Max(0.01 * chordDist / deg, Math.Min(maxHandle, vEnd * dom.Length / deg));
@@ -2213,6 +2375,97 @@ namespace CADacombs.Core.Curves
                 {
                     minDev = bestFwdLb;
                     return null;
+                }
+            }
+
+            double fairFrac = activeDevTol >= 0.05 * arcLen ? 0.95 : 0.50;
+            double fairDevLimit = Math.Min(0.96 * activeDevTol, fairFrac * activeDevTol);
+            if (activeDevTol < double.MaxValue && bestBiDev < 0.90 * fairDevLimit)
+            {
+                double origUnfair = ComputeControlPolygonUnfairness(bestCvs);
+                if (origUnfair > 1.35)
+                {
+                    double angTolFair = Math.Max(0.1 * docAngRad, 1e-6);
+                    double curvTolFair = Math.Max(0.1 * docRelTol, 1e-6);
+                    double[] fairAlphas = { 0.0, 0.35, 0.8, 1.5, 2.5, 3.5 };
+                    var fairSeeds = new (double A0, double A1, double[] InitU)[]
+                    {
+                        (aArc, aArc, uChord),
+                        (Math.Max(minHandle, 0.80 * aArc), Math.Max(minHandle, 0.80 * aArc), uSCurve),
+                        (Math.Max(minHandle, 0.40 * aArc), Math.Max(minHandle, 0.40 * aArc), uSCurve),
+                        (Math.Max(minHandle, 0.16 * aArc), Math.Max(minHandle, 0.16 * aArc), uSCurve)
+                    };
+                    var fairBestU = new double[nInner];
+
+                    for (int ai = 0; ai < fairAlphas.Length; ai++)
+                    {
+                        double alpha = fairAlphas[ai];
+                        Point3d[] fCvs = null;
+                        double fBiDev = double.MaxValue;
+                        double fa0 = aArc, fa1 = aArc;
+
+                        for (int s = 0; s < fairSeeds.Length; s++)
+                        {
+                            Array.Copy(fairSeeds[s].InitU, workU, nInner);
+                            Point3d[] cTry = null;
+                            (double FwdLowerBound, double BiDev) fm = (double.MaxValue, double.MaxValue);
+                            for (int it = 0; it < 3; it++)
+                            {
+                                cTry = SolveG3LinearDofs(fairSeeds[s].A0, fairSeeds[s].A1, workU, alpha);
+                                if (cTry == null) break;
+                                fm = ProjectAndMeasureG3(cTry, workU);
+                            }
+                            if (cTry != null && fm.BiDev < fBiDev)
+                            {
+                                fCvs = cTry; fBiDev = fm.BiDev;
+                                fa0 = fairSeeds[s].A0; fa1 = fairSeeds[s].A1;
+                                Array.Copy(workU, fairBestU, nInner);
+                            }
+                        }
+
+                        if (fCvs == null) continue;
+
+                        double fStep = 0.14 * Math.Max(fa0, fa1);
+                        for (int iter = 0; iter < 10; iter++)
+                        {
+                            bool imp = false;
+                            for (int d = 0; d < 8; d++)
+                            {
+                                double na0 = fa0 + dA0[d] * fStep;
+                                double na1 = fa1 + dA1[d] * fStep;
+                                if (na0 <= minHandle || na1 <= minHandle || na0 > maxHandle * 2.0 || na1 > maxHandle * 2.0)
+                                    continue;
+                                Point3d[] cTry = SolveG3LinearDofs(na0, na1, fairBestU, alpha);
+                                if (cTry == null) continue;
+                                var fm = ProjectAndMeasureG3(cTry, workU);
+                                if (fm.BiDev < fBiDev - 1e-10)
+                                {
+                                    fCvs = cTry; fBiDev = fm.BiDev; fa0 = na0; fa1 = na1;
+                                    Array.Copy(workU, fairBestU, nInner);
+                                    imp = true; break;
+                                }
+                            }
+                            if (!imp)
+                            {
+                                fStep *= 0.5;
+                                if (fStep < 1e-4 * chordDist) break;
+                            }
+                        }
+
+                        if (fBiDev <= fairDevLimit && ComputeControlPolygonUnfairness(fCvs) < origUnfair - 0.10)
+                        {
+                            NurbsCurve fairCurve = NurbsCurve.Create(false, deg, fCvs);
+                            if (fairCurve != null && fairCurve.IsValid && fairCurve.SpanCount == 1 &&
+                                VerifyEndG3Continuity(crvIn, fairCurve, angTolFair, curvTolFair) &&
+                                Curve.GetDistancesBetweenCurves(sampleSource, fairCurve, distTol, out double fairDev, out _, out _, out _, out _, out _) &&
+                                fairDev <= fairDevLimit)
+                            {
+                                minDev = fairDev;
+                                return fairCurve;
+                            }
+                            fairCurve?.Dispose();
+                        }
+                    }
                 }
             }
 
@@ -2425,6 +2678,49 @@ namespace CADacombs.Core.Curves
                 return true;
 
             return (jIn - jOut).Length / maxLen <= Math.Max(relTol * 5.0, 1e-3);
+        }
+
+        private static double ComputeBezierCvUnfairness(NurbsCurve nc)
+        {
+            if (nc == null || nc.Points.Count < 3) return 1.0;
+            var pts = new Point3d[nc.Points.Count];
+            for (int i = 0; i < pts.Length; i++)
+                pts[i] = nc.Points[i].Location;
+            return ComputeControlPolygonUnfairness(pts);
+        }
+
+        /// <summary>
+        /// Scale-invariant control-polygon leg evenness metric (>= 1.0, where 1.0 is perfectly uniform).
+        /// Emphasizes boundary tangent-leg ratios (L01:L12, and L12:L23 for degree >= 7) plus overall adjacent leg balance.
+        /// </summary>
+        private static double ComputeControlPolygonUnfairness(Point3d[] pts)
+        {
+            if (pts == null || pts.Length < 3) return 1.0;
+            int nLegs = pts.Length - 1;
+            var legs = new double[nLegs];
+            for (int i = 0; i < nLegs; i++)
+            {
+                legs[i] = pts[i].DistanceTo(pts[i + 1]);
+                if (legs[i] <= 1e-12) return 1e6;
+            }
+
+            double maxAdj = 1.0;
+            var adj = new double[nLegs - 1];
+            for (int i = 0; i < nLegs - 1; i++)
+            {
+                double hi = Math.Max(legs[i], legs[i + 1]);
+                double lo = Math.Min(legs[i], legs[i + 1]);
+                adj[i] = hi / lo;
+                if (adj[i] > maxAdj) maxAdj = adj[i];
+            }
+
+            double worstBoundary = Math.Max(adj[0], adj[nLegs - 2]);
+            if (nLegs >= 7 && nLegs - 3 >= 1)
+            {
+                worstBoundary = Math.Max(worstBoundary, Math.Max(adj[1], adj[nLegs - 3]));
+            }
+
+            return worstBoundary + 0.15 * (maxAdj - 1.0);
         }
     }
 }

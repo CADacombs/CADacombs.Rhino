@@ -54,6 +54,36 @@ namespace CADacombs.Core.Curves
             return best;
         }
 
+        private static int EvaluateInternalKnotContinuity(NurbsCurve nc, double t, double posTol, double angleTolDeg, double curvTolPct)
+        {
+            var vBelow = ContinuityUtils.GetContinuityVectorsAt(nc, t, CurveEvaluationSide.Below);
+            var vAbove = ContinuityUtils.GetContinuityVectorsAt(nc, t, CurveEvaluationSide.Above);
+
+            int level = ContinuityUtils.GetContinuityLevel(vBelow, vAbove, posTol, angleTolDeg, angleTolDeg, curvTolPct) ?? 0;
+
+            // By B-spline continuity theory, any non-degenerate interior knot of multiplicity m in a degree-p
+            // B-spline is mathematically C^(p - m) (at least G^min(3, p - m)), preventing Below-vs-Above ULP
+            // rounding noise at tight curvature tolerances from falsely rejecting smooth simple knots.
+            if (!vBelow.Tangent.IsTiny() && !vAbove.Tangent.IsTiny())
+            {
+                double tTol = 1e-12 * Math.Max(1.0, Math.Abs(t));
+                int mult = 0;
+                for (int i = nc.Degree; i < nc.Knots.Count - nc.Degree; i++)
+                {
+                    if (Math.Abs(nc.Knots[i] - t) <= tTol)
+                        mult++;
+                }
+                if (mult > 0)
+                {
+                    int parametricFloor = Math.Min(3, Math.Max(0, nc.Degree - mult));
+                    if (parametricFloor > level)
+                        level = parametricFloor;
+                }
+            }
+
+            return level;
+        }
+
         private static Dictionary<double, int> GetInternalContinuities(NurbsCurve nc, double posTol, double angleTolDeg, double curvTolPct)
         {
             var dict = new Dictionary<double, int>();
@@ -66,11 +96,7 @@ namespace CADacombs.Core.Curves
 
             foreach (double t in uniqueKnots)
             {
-                var vBelow = ContinuityUtils.GetContinuityVectorsAt(nc, t, CurveEvaluationSide.Below);
-                var vAbove = ContinuityUtils.GetContinuityVectorsAt(nc, t, CurveEvaluationSide.Above);
-
-                int level = ContinuityUtils.GetContinuityLevel(vBelow, vAbove, posTol, angleTolDeg, angleTolDeg, curvTolPct) ?? 0;
-                dict[t] = level;
+                dict[t] = EvaluateInternalKnotContinuity(nc, t, posTol, angleTolDeg, curvTolPct);
             }
             return dict;
         }
@@ -100,7 +126,7 @@ namespace CADacombs.Core.Curves
         /// (with simple C^4 interior knots if split) that preserves exact G2 (position, tangent,
         /// and 1/R curvature) at both endpoints and stays within 0.1 * ModelAbsoluteTolerance.
         /// </summary>
-        private static NurbsCurve CreatePolynomialArcNurbs(Curve origCrv, Arc arc, double devTol)
+        private static NurbsCurve CreatePolynomialArcNurbs(Curve origCrv, Arc arc, double devTol, int minSpansFloor = 1)
         {
             Point3d center = arc.Center;
             double radius = arc.Radius;
@@ -137,7 +163,7 @@ namespace CADacombs.Core.Curves
                 arcTol = Math.Max(RhinoMath.ZeroTolerance, Math.Min(arcTol, 0.25 * devTol));
 
             const int deg = 5;
-            int minSpans = Math.Max(1, (int)Math.Ceiling(totalSweep / (5.0 * Math.PI / 6.0)));
+            int minSpans = Math.Max(Math.Max(1, minSpansFloor), (int)Math.Ceiling(totalSweep / (5.0 * Math.PI / 6.0)));
 
             for (int nSpans = minSpans; nSpans <= 32; nSpans++)
             {
@@ -375,7 +401,7 @@ namespace CADacombs.Core.Curves
         private static bool PrepareNurbsForContinuity(
             Curve origCrv, ref NurbsCurve ncWip,
             int continuity, int minCpNeeded, int lineMode, int arcMode, int incrAsNeeded,
-            double devTol, bool isPairMode, out string errorMsg)
+            double devTol, bool isPairMode, out string errorMsg, int arcMinSpansFloor = 1)
         {
             errorMsg = null;
             string noun = isPairMode ? "a curve" : "the curve";
@@ -390,8 +416,8 @@ namespace CADacombs.Core.Curves
                 }
 
                 NurbsCurve polyArc = (continuity >= 3 || minCpNeeded >= 8)
-                    ? CreatePolynomialArcNurbsG3(origCrv, convArc, devTol)
-                    : CreatePolynomialArcNurbs(origCrv, convArc, devTol);
+                    ? CreatePolynomialArcNurbsG3(origCrv, convArc, devTol, arcMinSpansFloor)
+                    : CreatePolynomialArcNurbs(origCrv, convArc, devTol, arcMinSpansFloor);
                 if (polyArc == null)
                 {
                     errorMsg = "Failed to convert arc to NURBS.";
@@ -527,7 +553,8 @@ namespace CADacombs.Core.Curves
             double posTol,
             double angleTolDeg,
             double curvTolPct,
-            bool debug)
+            bool debug,
+            int arcMinSpansFloor = 1)
         {
             NurbsCurve ncMod = crvToMod.ToNurbsCurve();
             NurbsCurve ncRef = crvRef.ToNurbsCurve();
@@ -540,12 +567,13 @@ namespace CADacombs.Core.Curves
             }
 
             int minCpNeeded = preserveOtherEnd + continuity + 1;
-            if (!PrepareNurbsForContinuity(crvToMod, ref ncMod, continuity, minCpNeeded, lineMode, arcMode, incrAsNeeded, devTol, false, out string prepErr))
+            if (!PrepareNurbsForContinuity(crvToMod, ref ncMod, continuity, minCpNeeded, lineMode, arcMode, incrAsNeeded, devTol, false, out string prepErr, arcMinSpansFloor))
             {
                 ncMod?.Dispose();
                 ncRef.Dispose();
                 return (null, prepErr);
             }
+            int initialSpanCount = ncMod.SpanCount;
 
             double tRef = refT1 ? ncRef.Domain.T1 : ncRef.Domain.T0;
             Point3d ptTarget = refT1 ? ncRef.PointAtEnd : ncRef.PointAtStart;
@@ -610,9 +638,7 @@ namespace CADacombs.Core.Curves
             double bestAvgDev = double.MaxValue;
             double bestMaxDev = double.MaxValue;
 
-            bool origZeroStart = crvToMod.CurvatureAt(crvToMod.Domain.T0).Length <= 1e-6;
-            bool origZeroEnd = crvToMod.CurvatureAt(crvToMod.Domain.T1).Length <= 1e-6;
-            int origInf = preventExtraInflections ? CountEffectiveInflections(crvToMod, origZeroStart, origZeroEnd) : 0;
+            int origInf = crvToMod.InflectionPoints()?.Length ?? 0;
             var origInternalCont = preserveInternalContinuity ? GetInternalContinuities(ncMod, posTol, angleTolDeg, curvTolPct) : null;
 
             bool rejectedByInflection = false;
@@ -640,9 +666,7 @@ namespace CADacombs.Core.Curves
                     bool degraded = false;
                     foreach (var kvp in origInternalCont)
                     {
-                        var vB = ContinuityUtils.GetContinuityVectorsAt(cand.Curve, kvp.Key, CurveEvaluationSide.Below);
-                        var vA = ContinuityUtils.GetContinuityVectorsAt(cand.Curve, kvp.Key, CurveEvaluationSide.Above);
-                        int newCont = ContinuityUtils.GetContinuityLevel(vB, vA, posTol, angleTolDeg, angleTolDeg, curvTolPct) ?? 0;
+                        int newCont = EvaluateInternalKnotContinuity(cand.Curve, kvp.Key, posTol, angleTolDeg, curvTolPct);
 
                         int targetCont = Math.Min(kvp.Value, maxInternalContinuity);
                         if (newCont < targetCont)
@@ -662,9 +686,7 @@ namespace CADacombs.Core.Curves
 
                 if (preventExtraInflections)
                 {
-                    bool candZeroStart = origZeroStart || (!modT1 && continuity >= 2 && cand.Curve.CurvatureAt(cand.Curve.Domain.T0).Length <= 1e-6);
-                    bool candZeroEnd = origZeroEnd || (modT1 && continuity >= 2 && cand.Curve.CurvatureAt(cand.Curve.Domain.T1).Length <= 1e-6);
-                    int candInf = CountEffectiveInflections(cand.Curve, candZeroStart, candZeroEnd);
+                    int candInf = cand.Curve.InflectionPoints()?.Length ?? 0;
                     if (candInf > origInf)
                     {
                         if (debug) RhinoApp.WriteLine($"    [Rejected] Added extra inflection points (Original: {origInf}, New: {candInf})");
@@ -704,6 +726,25 @@ namespace CADacombs.Core.Curves
             ncMod.Dispose();
             ncRef.Dispose();
 
+            // Adaptive span retry: when an Arc->NURBS conversion exceeds devTol during G2/G3 end deformation,
+            // escalate the uniform polynomial arc span count so deformation stays localized within devTol.
+            if (winner == null && rejectedByDev && arcMode == 2 && arcMinSpansFloor <= 1 &&
+                devTol < double.MaxValue && continuity >= 2 && TryGetConvertibleArc(crvToMod, out _))
+            {
+                int[] retryFloors = { 4, 6, 8, 12, 16, 24 };
+                for (int rf = 0; rf < retryFloors.Length; rf++)
+                {
+                    if (retryFloors[rf] <= initialSpanCount) continue;
+                    var retry = SolveNurbsOneCurve(
+                        crvToMod, crvRef, modT1, refT1,
+                        continuity, preserveOtherEnd, lineMode, arcMode, incrAsNeeded,
+                        devTol, preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
+                        posTol, angleTolDeg, curvTolPct, debug, retryFloors[rf]);
+                    if (retry.Result != null)
+                        return retry;
+                }
+            }
+
             string errorMsg = null;
             if (winner == null)
             {
@@ -733,7 +774,8 @@ namespace CADacombs.Core.Curves
             double posTol,
             double angleTolDeg,
             double curvTolPct,
-            bool debug)
+            bool debug,
+            int arcMinSpansFloor = 1)
         {
             NurbsCurve ncWipA = crvA.ToNurbsCurve();
             NurbsCurve ncWipB = crvB.ToNurbsCurve();
@@ -747,19 +789,20 @@ namespace CADacombs.Core.Curves
 
             int minCpNeeded = preserveOtherEnd + continuity + 1;
 
-            if (!PrepareNurbsForContinuity(crvA, ref ncWipA, continuity, minCpNeeded, lineMode, arcMode, incrAsNeeded, devTol, true, out string errA))
+            if (!PrepareNurbsForContinuity(crvA, ref ncWipA, continuity, minCpNeeded, lineMode, arcMode, incrAsNeeded, devTol, true, out string errA, arcMinSpansFloor))
             {
                 ncWipA?.Dispose();
                 ncWipB?.Dispose();
                 return (null, null, errA);
             }
 
-            if (!PrepareNurbsForContinuity(crvB, ref ncWipB, continuity, minCpNeeded, lineMode, arcMode, incrAsNeeded, devTol, true, out string errB))
+            if (!PrepareNurbsForContinuity(crvB, ref ncWipB, continuity, minCpNeeded, lineMode, arcMode, incrAsNeeded, devTol, true, out string errB, arcMinSpansFloor))
             {
                 ncWipA?.Dispose();
                 ncWipB?.Dispose();
                 return (null, null, errB);
             }
+            int initialMaxSpans = Math.Max(ncWipA.SpanCount, ncWipB.SpanCount);
 
             double tA = modT1_A ? ncWipA.Domain.T1 : ncWipA.Domain.T0;
             double tB = modT1_B ? ncWipB.Domain.T1 : ncWipB.Domain.T0;
@@ -899,12 +942,8 @@ namespace CADacombs.Core.Curves
             double bestMaxDevA = double.MaxValue;
             double bestMaxDevB = double.MaxValue;
 
-            bool origZeroStartA = crvA.CurvatureAt(crvA.Domain.T0).Length <= 1e-6;
-            bool origZeroEndA = crvA.CurvatureAt(crvA.Domain.T1).Length <= 1e-6;
-            bool origZeroStartB = crvB.CurvatureAt(crvB.Domain.T0).Length <= 1e-6;
-            bool origZeroEndB = crvB.CurvatureAt(crvB.Domain.T1).Length <= 1e-6;
-            int origInfA = preventExtraInflections ? CountEffectiveInflections(crvA, origZeroStartA, origZeroEndA) : 0;
-            int origInfB = preventExtraInflections ? CountEffectiveInflections(crvB, origZeroStartB, origZeroEndB) : 0;
+            int origInfA = crvA.InflectionPoints()?.Length ?? 0;
+            int origInfB = crvB.InflectionPoints()?.Length ?? 0;
 
             var origInternalContA = preserveInternalContinuity ? GetInternalContinuities(ncWipA, posTol, angleTolDeg, curvTolPct) : null;
             var origInternalContB = preserveInternalContinuity ? GetInternalContinuities(ncWipB, posTol, angleTolDeg, curvTolPct) : null;
@@ -946,9 +985,7 @@ namespace CADacombs.Core.Curves
                     {
                         foreach (var kvp in origInternalContA)
                         {
-                            var vB = ContinuityUtils.GetContinuityVectorsAt(candA, kvp.Key, CurveEvaluationSide.Below);
-                            var vA = ContinuityUtils.GetContinuityVectorsAt(candA, kvp.Key, CurveEvaluationSide.Above);
-                            int newCont = ContinuityUtils.GetContinuityLevel(vB, vA, posTol, angleTolDeg, angleTolDeg, curvTolPct) ?? 0;
+                            int newCont = EvaluateInternalKnotContinuity(candA, kvp.Key, posTol, angleTolDeg, curvTolPct);
 
                             int targetCont = Math.Min(kvp.Value, maxInternalContinuity);
                             if (newCont < targetCont)
@@ -963,9 +1000,7 @@ namespace CADacombs.Core.Curves
                     {
                         foreach (var kvp in origInternalContB)
                         {
-                            var vB = ContinuityUtils.GetContinuityVectorsAt(candB, kvp.Key, CurveEvaluationSide.Below);
-                            var vA = ContinuityUtils.GetContinuityVectorsAt(candB, kvp.Key, CurveEvaluationSide.Above);
-                            int newCont = ContinuityUtils.GetContinuityLevel(vB, vA, posTol, angleTolDeg, angleTolDeg, curvTolPct) ?? 0;
+                            int newCont = EvaluateInternalKnotContinuity(candB, kvp.Key, posTol, angleTolDeg, curvTolPct);
 
                             int targetCont = Math.Min(kvp.Value, maxInternalContinuity);
                             if (newCont < targetCont)
@@ -988,12 +1023,8 @@ namespace CADacombs.Core.Curves
 
                 if (preventExtraInflections)
                 {
-                    bool candZeroStartA = origZeroStartA || (!modT1_A && continuity >= 2 && candA.CurvatureAt(candA.Domain.T0).Length <= 1e-6);
-                    bool candZeroEndA = origZeroEndA || (modT1_A && continuity >= 2 && candA.CurvatureAt(candA.Domain.T1).Length <= 1e-6);
-                    bool candZeroStartB = origZeroStartB || (!modT1_B && continuity >= 2 && candB.CurvatureAt(candB.Domain.T0).Length <= 1e-6);
-                    bool candZeroEndB = origZeroEndB || (modT1_B && continuity >= 2 && candB.CurvatureAt(candB.Domain.T1).Length <= 1e-6);
-                    int candInfA = CountEffectiveInflections(candA, candZeroStartA, candZeroEndA);
-                    int candInfB = CountEffectiveInflections(candB, candZeroStartB, candZeroEndB);
+                    int candInfA = candA.InflectionPoints()?.Length ?? 0;
+                    int candInfB = candB.InflectionPoints()?.Length ?? 0;
                     if (candInfA > origInfA || candInfB > origInfB)
                     {
                         if (debug) RhinoApp.WriteLine($"    [Rejected] Added extra inflection points (OrigA: {origInfA}, OrigB: {origInfB} | CandA: {candInfA}, CandB: {candInfB})");
@@ -1042,6 +1073,24 @@ namespace CADacombs.Core.Curves
                 if (debug) RhinoApp.WriteLine($"[Debug] Discarding Result B: Max deviation ({bestMaxDevB:g}) is below ZeroTolerance.");
                 winner.ResultB.Dispose();
                 winner.ResultB = null;
+            }
+
+            if (winner.ResultA == null && winner.ResultB == null && rejectedByDev && arcMode == 2 &&
+                arcMinSpansFloor <= 1 && devTol < double.MaxValue && continuity >= 2 &&
+                (TryGetConvertibleArc(crvA, out _) || TryGetConvertibleArc(crvB, out _)))
+            {
+                int[] retryFloors = { 4, 6, 8, 12, 16, 24 };
+                for (int rf = 0; rf < retryFloors.Length; rf++)
+                {
+                    if (retryFloors[rf] <= initialMaxSpans) continue;
+                    var retry = SolveNurbsBothCurves(
+                        crvA, crvB, modT1_A, modT1_B,
+                        continuity, preserveOtherEnd, lineMode, arcMode, incrAsNeeded,
+                        devTol, preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
+                        posTol, angleTolDeg, curvTolPct, debug, retryFloors[rf]);
+                    if (retry.ResultA != null || retry.ResultB != null)
+                        return retry;
+                }
             }
 
             string errorMsg = null;
@@ -1741,17 +1790,26 @@ namespace CADacombs.Core.Curves
         /// exact G3 continuity (position, tangent, 1/R curvature, and zero d(kappa)/ds and torsion)
         /// at both endpoints while staying within 0.1 * ModelAbsoluteTolerance.
         /// </summary>
-        private static NurbsCurve CreatePolynomialArcNurbsG3(Curve origCrv, Arc arc, double devTol)
+        private static NurbsCurve CreatePolynomialArcNurbsG3(Curve origCrv, Arc arc, double devTol, int minSpansFloor = 1)
         {
-            NurbsCurve basePoly = CreatePolynomialArcNurbs(origCrv, arc, devTol);
+            NurbsCurve basePoly = CreatePolynomialArcNurbs(origCrv, arc, devTol, minSpansFloor);
             if (basePoly == null)
                 return null;
 
-            if (basePoly.Degree < 7)
-                basePoly.IncreaseDegree(7);
-
-            while (basePoly.Points.Count < 8)
-                InsertInteriorKnotsSafely(basePoly, 8 - basePoly.Points.Count);
+            // Elevate to single-span Degree-7 Bezier only when 1 span suffices and Degree 7 is permitted;
+            // otherwise use a uniform >=3-span Degree-5 B-spline (simple C^4 knots, >=8 CVs, zero triple knots).
+            if (basePoly.SpanCount == 1 && minSpansFloor <= 1 && SnapElevatedDegree(7, isSingleSpanPolynomial: true) == 7)
+            {
+                if (basePoly.Degree < 7)
+                    basePoly.IncreaseDegree(7);
+            }
+            else if (basePoly.Points.Count < 8)
+            {
+                basePoly.Dispose();
+                basePoly = CreatePolynomialArcNurbs(origCrv, arc, devTol, minSpansFloor: Math.Max(3, minSpansFloor));
+                if (basePoly == null)
+                    return null;
+            }
 
             Point3d pStart = origCrv.PointAtStart;
             Point3d pEnd = origCrv.PointAtEnd;
@@ -1787,104 +1845,7 @@ namespace CADacombs.Core.Curves
             return basePoly;
         }
 
-        /// <summary>
-        /// Counts interior curvature inflections while ignoring floating-point zero-flicker artifacts
-        /// reported by Curve.InflectionPoints() right at a zero-curvature (kappa = 0) boundary.
-        /// Genuine reverse-bend S-hooks near an endpoint are still counted and rejected.
-        /// </summary>
-        private static int CountEffectiveInflections(Curve crv, bool zeroCurvStart, bool zeroCurvEnd)
-        {
-            if (crv == null) return 0;
-            Point3d[] pts = crv.InflectionPoints();
-            if (pts == null || pts.Length == 0) return 0;
-            if (!zeroCurvStart && !zeroCurvEnd) return pts.Length;
 
-            Interval dom = crv.Domain;
-            double domLen = dom.Length;
-            if (domLen <= RhinoMath.ZeroTolerance) return 0;
-
-            double peakCurv = 0.0;
-            for (int i = 0; i <= 16; i++)
-            {
-                double kLen = crv.CurvatureAt(dom.ParameterAt(i / 16.0)).Length;
-                if (kLen > peakCurv) peakCurv = kLen;
-            }
-            if (peakCurv <= 1e-9) return 0;
-
-            double crvLen = Math.Max(crv.GetLength(), 1e-9);
-            double noiseCurvTol = Math.Max(1e-7, 1e-3 * peakCurv);
-            double reverseCurvTol = Math.Max(1e-8, 2e-4 * peakCurv);
-
-            int effectiveCount = 0;
-            for (int p = 0; p < pts.Length; p++)
-            {
-                if (!crv.ClosestPoint(pts[p], out double tInf))
-                {
-                    effectiveCount++;
-                    continue;
-                }
-
-                double u = (tInf - dom.T0) / domLen;
-                bool isBoundaryArtifact = false;
-
-                if (zeroCurvStart && (u <= 0.12 || pts[p].DistanceTo(crv.PointAtStart) <= 0.08 * crvLen))
-                {
-                    Vector3d kRef = crv.CurvatureAt(dom.ParameterAt(Math.Min(0.5, Math.Max(u + 0.10, 0.15))));
-                    if (kRef.Length <= 1e-9) kRef = crv.CurvatureAt(dom.Mid);
-                    Vector3d kDir = kRef;
-                    bool hasDir = kDir.Unitize();
-
-                    double maxSubCurv = 0.0;
-                    double maxRevCurv = 0.0;
-                    for (int s = 1; s <= 8; s++)
-                    {
-                        double ts = dom.T0 + (s / 9.0) * (tInf - dom.T0);
-                        Vector3d ks = crv.CurvatureAt(ts);
-                        double len = ks.Length;
-                        if (len > maxSubCurv) maxSubCurv = len;
-                        if (hasDir)
-                        {
-                            double proj = ks * kDir;
-                            if (proj < 0.0 && -proj > maxRevCurv) maxRevCurv = -proj;
-                        }
-                    }
-
-                    if (maxSubCurv <= noiseCurvTol || (hasDir && maxRevCurv <= reverseCurvTol))
-                        isBoundaryArtifact = true;
-                }
-
-                if (!isBoundaryArtifact && zeroCurvEnd && ((1.0 - u) <= 0.12 || pts[p].DistanceTo(crv.PointAtEnd) <= 0.08 * crvLen))
-                {
-                    Vector3d kRef = crv.CurvatureAt(dom.ParameterAt(Math.Max(0.5, Math.Min(u - 0.10, 0.85))));
-                    if (kRef.Length <= 1e-9) kRef = crv.CurvatureAt(dom.Mid);
-                    Vector3d kDir = kRef;
-                    bool hasDir = kDir.Unitize();
-
-                    double maxSubCurv = 0.0;
-                    double maxRevCurv = 0.0;
-                    for (int s = 1; s <= 8; s++)
-                    {
-                        double ts = tInf + (s / 9.0) * (dom.T1 - tInf);
-                        Vector3d ks = crv.CurvatureAt(ts);
-                        double len = ks.Length;
-                        if (len > maxSubCurv) maxSubCurv = len;
-                        if (hasDir)
-                        {
-                            double proj = ks * kDir;
-                            if (proj < 0.0 && -proj > maxRevCurv) maxRevCurv = -proj;
-                        }
-                    }
-
-                    if (maxSubCurv <= noiseCurvTol || (hasDir && maxRevCurv <= reverseCurvTol))
-                        isBoundaryArtifact = true;
-                }
-
-                if (!isBoundaryArtifact)
-                    effectiveCount++;
-            }
-
-            return effectiveCount;
-        }
 
         private static double GetNaturalForwardBoundarySpeed(NurbsCurve nc, bool atT1)
         {
