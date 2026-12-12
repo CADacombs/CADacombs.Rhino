@@ -18,6 +18,7 @@ namespace CADacombs.Commands.Modeling.Curves
         private const int FallbackMinHeight = 625;
         private const int DefaultDialogHeight = 690;
         private const int MaxPreviewCacheEntries = 32;
+        private const int ProgressStepsPerChain = 1000;
         private const string OriginalCacheKey = "__ORIGINAL__";
 
         private readonly Rhino.PersistentSettings _settings;
@@ -59,12 +60,15 @@ namespace CADacombs.Commands.Modeling.Curves
         private RadioButton _rbIntG2;
         private RadioButton _rbIntG3;
 
-        private Expander _expDiagnostics;
-        private Control _diagContent;
+        private Expander _expPreview;
+        private Control _previewContent;
         private DropDown _ddJointPins;
         private CheckBox _chkInternalKnotDots;
         private CheckBox _chkShowMaxDevCallout;
         private CheckBox _chkShowControlPolygons;
+
+        private Expander _expUtility;
+        private Control _utilityContent;
         private Button _btnReport;
         private CheckBox _chkReportToClipboard;
         private CheckBox _chkDebug;
@@ -75,11 +79,16 @@ namespace CADacombs.Commands.Modeling.Curves
         private RadioButtonList _rblState;
 
         private Panel _statusSlot;
+        private Control _solvingRow;
+        private Control _solvePendingRow;
         private Label _lblProcessedCount;
+        private Label _lblPendingStatus;
         private Label _lblMaxDev;
         private Label _lblInflections;
         private Label _lblMinRadius;
         private ProgressBar _progressBar;
+        private Button _btnCancelSolve;
+        private Button _btnSolve;
 
         // Fixed 6-row joint continuity table cells (Gap, G0, G1, G2, G3+, G∞)
         private Label[] _jointRowNameLabels;
@@ -87,9 +96,7 @@ namespace CADacombs.Commands.Modeling.Curves
         private Label[] _jointRowFinalLabels;
         private Label[] _jointRowDeltaLabels;
 
-        private Button _btnPreview;
         private TextBox _txtPreviewThk;
-        private TextBox _txtPreviewTimeout;
         private Drawable _btnColorLines;
         private Drawable _btnColorPolylines;
         private Drawable _btnColorArcs;
@@ -114,7 +121,15 @@ namespace CADacombs.Commands.Modeling.Curves
         private bool _isUpdatingTextProgrammatically = false;
         private bool _isSuppressingOptionEvents = false;
         private bool _hasAppliedMeasuredSize = false;
+        private bool _isUpdatingPreview = false;
+        private bool _restartPreviewRequested = false;
+        private bool _restartPreviewAutoRun = true;
+        private bool _abortPreviewForTyping = false;
+        private bool _cancelSolveRequested = false;
+        private bool _isClosingOrClosed = false;
+        private bool _scheduledAutoRun = true;
         private UITimer _typingTimer;
+        private UITimer _solveDelayTimer;
 
         private readonly Dictionary<string, PreviewCacheEntry> _previewCache =
             new Dictionary<string, PreviewCacheEntry>(StringComparer.Ordinal);
@@ -147,6 +162,7 @@ namespace CADacombs.Commands.Modeling.Curves
             public MaxDevCalloutInfo MaxDevCallout;
             public int ProcessedCount;
             public int ModifiedCount;
+            public double SolveTimeSeconds;
             public JointStats OutJoints;
             public CurveStats OutStats;
             public int InfPost;
@@ -194,6 +210,9 @@ namespace CADacombs.Commands.Modeling.Curves
             _typingTimer = new UITimer { Interval = 1.0 };
             _typingTimer.Elapsed += OnTypingTimerElapsed;
 
+            _solveDelayTimer = new UITimer { Interval = 0.03 };
+            _solveDelayTimer.Elapsed += OnSolveDelayTimerElapsed;
+
             Title = "CADacombs Smooth Joints";
             AutoSize = false;
             Resizable = true;
@@ -205,14 +224,29 @@ namespace CADacombs.Commands.Modeling.Curves
             this.MinimumSize = new Size(FallbackMinWidth, FallbackMinHeight);
             this.Size = new Size(FallbackMinWidth + 15, DefaultDialogHeight);
 
+            // INVARIANT: Intercept Esc while solving (paired with AbortButton = null in UpdatePreview)
+            // so Esc cancels the active solve instead of closing the dialog, and clears any queued restart.
+            this.KeyDown += (s, e) =>
+            {
+                if (e.Key == Keys.Escape && _isUpdatingPreview)
+                {
+                    _cancelSolveRequested = true;
+                    _restartPreviewRequested = false;
+                    _solveDelayTimer?.Stop();
+                    e.Handled = true;
+                }
+            };
+
+            // INVARIANT: Eto/WPF re-fires Shown on Windows minimize/restore. Keep initial SchedulePreview(true)
+            // inside the first-show guard so restoring Rhino never restarts a cancelled solve.
             this.Shown += (s, e) =>
             {
                 if (!_hasAppliedMeasuredSize)
                 {
                     _hasAppliedMeasuredSize = true;
                     ApplyMeasuredMinimumAndInitialSize();
+                    SchedulePreview(true);
                 }
-                UpdatePreview(true);
             };
         }
 
@@ -226,33 +260,42 @@ namespace CADacombs.Commands.Modeling.Curves
 
             bool wasExp1 = _expContinuityTolerances.Expanded;
             bool wasExp2 = _expNurbs.Expanded;
-            bool wasExp3 = _expDiagnostics.Expanded;
+            bool wasExp3 = _expPreview.Expanded;
+            bool wasExp4 = _expUtility.Expanded;
 
             _expContinuityTolerances.Expanded = true;
             _expNurbs.Expanded = true;
-            _expDiagnostics.Expanded = true;
+            _expPreview.Expanded = true;
+            _expUtility.Expanded = true;
 
             // Measure the actual expanded Scrollable content (includes WPF Expander chrome/indent + scrollContent padding)
             SizeF expandedScrollPref = _scrollArea.Content.GetPreferredSize(inf);
             SizeF contBodyPref = _contTolContent.GetPreferredSize(inf);
             SizeF nurbsBodyPref = _nurbsContent.GetPreferredSize(inf);
-            SizeF diagBodyPref = _diagContent.GetPreferredSize(inf);
+            SizeF previewBodyPref = _previewContent.GetPreferredSize(inf);
+            SizeF utilityBodyPref = _utilityContent.GetPreferredSize(inf);
 
             SizeF exp1HdrPref = _expContinuityTolerances.Header.GetPreferredSize(inf);
             SizeF exp2HdrPref = _expNurbs.Header.GetPreferredSize(inf);
-            SizeF exp3HdrPref = _expDiagnostics.Header.GetPreferredSize(inf);
+            SizeF exp3HdrPref = _expPreview.Header.GetPreferredSize(inf);
+            SizeF exp4HdrPref = _expUtility.Header.GetPreferredSize(inf);
 
             _expContinuityTolerances.Expanded = wasExp1;
             _expNurbs.Expanded = wasExp2;
-            _expDiagnostics.Expanded = wasExp3;
+            _expPreview.Expanded = wasExp3;
+            _expUtility.Expanded = wasExp4;
 
             int chromeW = Math.Max(14, this.Width - this.ClientSize.Width);
             int chromeH = Math.Max(32, this.Height - this.ClientSize.Height);
 
             // Add vertical scrollbar width (17 DIPs on Windows + 3 DIP margin) to the measured expanded scroll content.
             const float verticalScrollbarWidth = 20f;
-            float maxExpBodyW = Math.Max(contBodyPref.Width, Math.Max(nurbsBodyPref.Width, diagBodyPref.Width));
-            float maxExpHdrW = Math.Max(exp1HdrPref.Width, Math.Max(exp2HdrPref.Width, exp3HdrPref.Width));
+            float maxExpBodyW = Math.Max(
+                Math.Max(contBodyPref.Width, nurbsBodyPref.Width),
+                Math.Max(previewBodyPref.Width, utilityBodyPref.Width));
+            float maxExpHdrW = Math.Max(
+                Math.Max(exp1HdrPref.Width, exp2HdrPref.Width),
+                Math.Max(exp3HdrPref.Width, exp4HdrPref.Width));
             float reqScrollContentW = Math.Max(
                 moreHdrPref.Width,
                 Math.Max(
@@ -262,12 +305,13 @@ namespace CADacombs.Commands.Modeling.Curves
             float reqClientW = Math.Max(Math.Max(topPref.Width, bottomPref.Width), reqScrollContentW) + 12f;
             int measuredMinW = Math.Max(FallbackMinWidth, (int)Math.Ceiling(reqClientW) + chromeW);
 
-            // Reserve enough height in _scrollArea so all 3 collapsed expander headers fit with no scrollbar,
+            // Reserve enough height in _scrollArea so all 4 collapsed expander headers fit with no scrollbar,
             // and expanding any section at minimum dialog height shows content rows plus a draggable scrollbar thumb.
             float h1 = Math.Max(22f, exp1HdrPref.Height + 6f);
             float h2 = Math.Max(22f, exp2HdrPref.Height + 6f);
             float h3 = Math.Max(22f, exp3HdrPref.Height + 6f);
-            int minScrollH = Math.Max(104, (int)Math.Ceiling(h1 + h2 + h3 + 34f));
+            float h4 = Math.Max(22f, exp4HdrPref.Height + 6f);
+            int minScrollH = Math.Max(128, (int)Math.Ceiling(h1 + h2 + h3 + h4 + 34f));
             _scrollArea.MinimumSize = new Size(0, minScrollH);
 
             // Root TableLayout: 5 rows (Top, MoreSettingsHeader, Scroll, Sep, Bottom),
@@ -682,7 +726,8 @@ namespace CADacombs.Commands.Modeling.Curves
             _rblState.Items.Add(new ListItem { Text = "Original", Key = "Off" });
             _rblState.SelectedKey = "On";
 
-            _lblProcessedCount = new Label { Text = "Modified 0/0 curve(s)." };
+            _lblProcessedCount = new Label { Text = "Modified 0/0 curve(s).", VerticalAlignment = VerticalAlignment.Center };
+            _lblPendingStatus = new Label { Text = "Cancelled.", VerticalAlignment = VerticalAlignment.Center };
             _lblMaxDev = new Label
             {
                 Text = "Max dev: 0.0",
@@ -694,24 +739,41 @@ namespace CADacombs.Commands.Modeling.Curves
             _lblInflections = new Label { Text = "Inflections: 0->0", TextColor = Colors.DimGray };
             _lblMinRadius = new Label { Text = "Min radius: (None)->(None)", TextColor = Colors.DimGray };
 
-            _progressBar = new ProgressBar { MinValue = 0, MaxValue = Math.Max(1, _inputCurves.Count), Value = 0, Height = 12 };
+            _progressBar = new ProgressBar { MinValue = 0, MaxValue = Math.Max(1, _inputCurves.Count * ProgressStepsPerChain), Value = 0, Height = 14 };
+
+            _btnCancelSolve = new Button
+            {
+                Text = "Cancel",
+                MinimumSize = new Size(46, 21),
+                Width = 52,
+                ToolTip = "Cancel the current solve without closing the dialog."
+            };
+            _btnCancelSolve.Click += (s, e) =>
+            {
+                _restartPreviewRequested = false;
+                _solveDelayTimer?.Stop();
+                if (_isUpdatingPreview)
+                    _cancelSolveRequested = true;
+            };
+
+            _btnSolve = new Button
+            {
+                Text = "Solve",
+                MinimumSize = new Size(44, 21),
+                Width = 48,
+                TextColor = Colors.Red,
+                Font = new Font(SystemFont.Bold, SystemFonts.Default().Size),
+                ToolTip = "Run the joint smoothing solver."
+            };
+            _btnSolve.Click += (s, e) => SchedulePreview(false);
 
             _swatchFont = new Font(SystemFont.Bold, 8);
-
-            _btnPreview = new Button { Text = "Preview", MinimumSize = new Size(46, 22), Width = 50, Enabled = false };
-            _btnPreview.Click += (s, e) => UpdatePreview(false);
 
             _txtPreviewThk = new TextBox
             {
                 Text = SmoothCrvJointsOptions.PreviewThickness.ToString(),
-                Width = 24,
+                Width = 26,
                 ToolTip = "Preview curve thickness (1-100)."
-            };
-            _txtPreviewTimeout = new TextBox
-            {
-                Text = SmoothCrvJointsOptions.AutoPreviewTimeout.ToString(),
-                Width = 24,
-                ToolTip = "Auto-preview timeout in seconds (1-60)."
             };
 
             _btnColorLines = CreateColorSwatchButton(
@@ -789,8 +851,9 @@ namespace CADacombs.Commands.Modeling.Curves
             _rbIntG3.CheckedChanged += OnOptionChanged;
             _chkDebug.CheckedChanged += (s, e) =>
             {
-                if ((_chkDebug.Checked ?? false) && _rblState.SelectedKey == "On")
-                    UpdatePreview(true);
+                if (!_isSuppressingOptionEvents && !_isClosingOrClosed &&
+                    (_chkDebug.Checked ?? false) && _rblState.SelectedKey == "On")
+                    SchedulePreview(true);
             };
 
             _rblState.SelectedIndexChanged += OnOptionChanged;
@@ -803,7 +866,6 @@ namespace CADacombs.Commands.Modeling.Curves
             _txtCurvTol.TextChanged += OnToleranceTextChanged;
 
             _txtPreviewThk.TextChanged += OnPreviewThkChanged;
-            _txtPreviewTimeout.TextChanged += OnPreviewTimeoutChanged;
 
             DefaultButton = _btnOk;
             AbortButton = _btnCancel;
@@ -898,7 +960,37 @@ namespace CADacombs.Commands.Modeling.Curves
                 Content = nurbsStack
             };
 
-            // 3c. Diagnostics
+            // 3c. Preview (aligned with ccSimplifyCrv Preview tab)
+            var thkPair = new StackLayout
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 3,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Items = { new Label { Text = "Thk", VerticalAlignment = VerticalAlignment.Center }, _txtPreviewThk }
+            };
+
+            var colorBtnGroup = new StackLayout
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 2,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Items = { _btnColorLines, _btnColorPolylines, _btnColorArcs, _btnColorBeziers, _btnColorNurbs }
+            };
+
+            var previewDisplayBar = new TableLayout
+            {
+                Spacing = new Size(4, 0),
+                Rows =
+                {
+                    new TableRow(
+                        new TableCell(new Label { Text = "Curves", VerticalAlignment = VerticalAlignment.Center }, false),
+                        new TableCell(thkPair, false),
+                        new TableCell(null, true),
+                        new TableCell(colorBtnGroup, false)
+                    )
+                }
+            };
+
             var jointDotsRow = new TableLayout
             {
                 Spacing = new Size(6, 0),
@@ -924,6 +1016,31 @@ namespace CADacombs.Commands.Modeling.Curves
                 }
             };
 
+            var previewStack = new StackLayout
+            {
+                Padding = new Padding(0, 3, 2, 4),
+                Spacing = 4,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Items =
+                {
+                    previewDisplayBar,
+                    CreateCenteredHairline(),
+                    continuityDotsBlock,
+                    CreateCenteredHairline(),
+                    _chkShowMaxDevCallout,
+                    _chkShowControlPolygons
+                }
+            };
+            _previewContent = previewStack;
+
+            _expPreview = new Expander
+            {
+                Header = CreateSectionHeader("Preview", bold: false),
+                Expanded = false,
+                Content = previewStack
+            };
+
+            // 3d. Utility (aligned with ccSimplifyCrv Utility tab)
             var reportRow = new StackLayout
             {
                 Orientation = Orientation.Horizontal,
@@ -938,31 +1055,26 @@ namespace CADacombs.Commands.Modeling.Curves
                 Items = { _btnResetDefaults }
             };
 
-            var diagStack = new StackLayout
+            var utilityStack = new StackLayout
             {
                 Padding = new Padding(0, 3, 2, 4),
                 Spacing = 4,
                 HorizontalContentAlignment = HorizontalAlignment.Stretch,
                 Items =
                 {
-                    continuityDotsBlock,
-                    CreateCenteredHairline(),
-                    _chkShowMaxDevCallout,
-                    _chkShowControlPolygons,
-                    CreateCenteredHairline(),
                     reportRow,
                     _chkDebug,
                     CreateCenteredHairline(),
                     resetRow
                 }
             };
-            _diagContent = diagStack;
+            _utilityContent = utilityStack;
 
-            _expDiagnostics = new Expander
+            _expUtility = new Expander
             {
-                Header = CreateSectionHeader("Diagnostics", bold: false),
+                Header = CreateSectionHeader("Utility", bold: false),
                 Expanded = false,
-                Content = diagStack
+                Content = utilityStack
             };
 
             var scrollContent = new StackLayout
@@ -974,7 +1086,8 @@ namespace CADacombs.Commands.Modeling.Curves
                 {
                     _expContinuityTolerances,
                     _expNurbs,
-                    _expDiagnostics
+                    _expPreview,
+                    _expUtility
                 }
             };
 
@@ -983,62 +1096,41 @@ namespace CADacombs.Commands.Modeling.Curves
                 Border = BorderType.None,
                 ExpandContentWidth = true,
                 ExpandContentHeight = false,
-                MinimumSize = new Size(0, 104),
+                MinimumSize = new Size(0, 128),
                 Content = scrollContent
             };
 
             // 4. BOTTOM (FIXED, NON-SCROLLABLE) SECTION
             var jointTable = BuildFixedJointTable();
 
-            _statusSlot = new Panel
+            _solvingRow = new TableLayout
             {
-                Height = 18,
-                Content = _lblProcessedCount
-            };
-
-            var thkPair = new StackLayout
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 2,
-                VerticalContentAlignment = VerticalAlignment.Center,
-                Items = { new Label { Text = "Thk", VerticalAlignment = VerticalAlignment.Center }, _txtPreviewThk }
-            };
-
-            var timeoutPair = new StackLayout
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 2,
-                VerticalContentAlignment = VerticalAlignment.Center,
-                Items = { new Label { Text = "T/O", VerticalAlignment = VerticalAlignment.Center }, _txtPreviewTimeout }
-            };
-
-            var previewLeftGroup = new StackLayout
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 6,
-                VerticalContentAlignment = VerticalAlignment.Center,
-                Items = { _btnPreview, thkPair, timeoutPair }
-            };
-
-            var colorBtnGroup = new StackLayout
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 2,
-                VerticalContentAlignment = VerticalAlignment.Center,
-                Items = { _btnColorLines, _btnColorPolylines, _btnColorArcs, _btnColorBeziers, _btnColorNurbs }
-            };
-
-            var previewBar = new TableLayout
-            {
-                Spacing = new Size(4, 0),
+                Spacing = new Size(6, 0),
                 Rows =
                 {
                     new TableRow(
-                        new TableCell(previewLeftGroup, false),
-                        new TableCell(null, true),
-                        new TableCell(colorBtnGroup, false)
+                        new TableCell(new Panel { Padding = new Padding(0, 4, 0, 4), Content = _progressBar }, true),
+                        new TableCell(_btnCancelSolve, false)
                     )
                 }
+            };
+
+            _solvePendingRow = new TableLayout
+            {
+                Spacing = new Size(6, 0),
+                Rows =
+                {
+                    new TableRow(
+                        new TableCell(_lblPendingStatus, true),
+                        new TableCell(_btnSolve, false)
+                    )
+                }
+            };
+
+            _statusSlot = new Panel
+            {
+                Height = 24,
+                Content = _lblProcessedCount
             };
 
             // Equal 50/50 split filling full dialog width
@@ -1068,8 +1160,6 @@ namespace CADacombs.Commands.Modeling.Curves
                     _lblMinRadius,
                     jointTable,
                     new Panel { Height = 1, BackgroundColor = Colors.LightGrey },
-                    previewBar,
-                    new Panel { Height = 2 },
                     new StackLayout
                     {
                         Orientation = Orientation.Horizontal,
@@ -1189,13 +1279,6 @@ namespace CADacombs.Commands.Modeling.Curves
             return SmoothCrvJointsOptions.PreviewThickness;
         }
 
-        private int GetPreviewTimeoutSec()
-        {
-            if (int.TryParse(_txtPreviewTimeout.Text, out int v) && v >= 1 && v <= 60)
-                return v;
-            return SmoothCrvJointsOptions.AutoPreviewTimeout;
-        }
-
         private void OnPreviewThkChanged(object sender, EventArgs e)
         {
             if (_isUpdatingTextProgrammatically) return;
@@ -1212,30 +1295,16 @@ namespace CADacombs.Commands.Modeling.Curves
             }
         }
 
-        private void OnPreviewTimeoutChanged(object sender, EventArgs e)
-        {
-            if (_isUpdatingTextProgrammatically) return;
-            if (int.TryParse(_txtPreviewTimeout.Text, out int val) && val >= 1 && val <= 60)
-            {
-                _txtPreviewTimeout.BackgroundColor = Colors.White;
-                SmoothCrvJointsOptions.AutoPreviewTimeout = val;
-            }
-            else
-            {
-                _txtPreviewTimeout.BackgroundColor = Colors.LightPink;
-            }
-        }
-
         private void OnOptionChanged(object sender, EventArgs e)
         {
-            if (_isSuppressingOptionEvents) return;
+            if (_isSuppressingOptionEvents || _isClosingOrClosed) return;
             UpdateControlStates();
-            UpdatePreview(true);
+            SchedulePreview(true);
         }
 
         private void OnOverlaySettingChanged(object sender, EventArgs e)
         {
-            if (_isSuppressingOptionEvents) return;
+            if (_isSuppressingOptionEvents || _isClosingOrClosed) return;
             SmoothCrvJointsOptions.JointPinMode = Math.Max(0, Math.Min(2, _ddJointPins.SelectedIndex));
             SmoothCrvJointsOptions.ShowInternalKnotDots = _chkInternalKnotDots.Checked ?? true;
             SmoothCrvJointsOptions.ShowMaxDevCallout = _chkShowMaxDevCallout.Checked ?? true;
@@ -1316,8 +1385,6 @@ namespace CADacombs.Commands.Modeling.Curves
 
                 _txtPreviewThk.Text = SmoothCrvJointsOptions.PreviewThickness.ToString();
                 _txtPreviewThk.BackgroundColor = Colors.White;
-                _txtPreviewTimeout.Text = SmoothCrvJointsOptions.AutoPreviewTimeout.ToString();
-                _txtPreviewTimeout.BackgroundColor = Colors.White;
 
                 _ddJointPins.SelectedIndex = Math.Max(0, Math.Min(2, SmoothCrvJointsOptions.JointPinMode));
                 _chkInternalKnotDots.Checked = SmoothCrvJointsOptions.ShowInternalKnotDots;
@@ -1335,25 +1402,29 @@ namespace CADacombs.Commands.Modeling.Curves
 
             UpdateControlStates();
             SyncConduitSettings();
-            UpdatePreview(true);
+            SchedulePreview(true);
         }
 
         private void OnToleranceTextChanged(object sender, EventArgs e)
         {
-            if (_isUpdatingTextProgrammatically) return;
+            if (_isUpdatingTextProgrammatically || _isClosingOrClosed) return;
+
+            _solveDelayTimer?.Stop();
+            if (_isUpdatingPreview)
+            {
+                _abortPreviewForTyping = true;
+                _restartPreviewRequested = false;
+            }
 
             _previewPending = true;
             _btnOk.Enabled = false;
 
+            _statusSlot.Content = _lblProcessedCount;
             _lblProcessedCount.Text = "Waiting for input...";
             _lblMaxDev.Text = "Max dev: ...";
             _lblInflections.Text = "Inflections: ...";
             _lblMinRadius.Text = "Min radius: ...";
             DimJointTablePending();
-
-            _btnPreview.Enabled = false;
-            _btnPreview.TextColor = SystemColors.ControlText;
-            _btnPreview.Font = new Font(SystemFont.Default, _btnPreview.Font.Size);
 
             _typingTimer.Stop();
             _typingTimer.Start();
@@ -1424,8 +1495,8 @@ namespace CADacombs.Commands.Modeling.Curves
                 SmoothCrvJointsOptions.SkipCurvTolPct = crvOpt;
 
                 _isUpdatingTextProgrammatically = false;
-                if (allValid) UpdatePreview(true);
-                else SetPreviewRequired("Invalid tolerance entered.");
+                if (allValid) SchedulePreview(true);
+                else SetPreviewRequired("Invalid tolerance.", canSolve: false);
             });
         }
 
@@ -1512,37 +1583,38 @@ namespace CADacombs.Commands.Modeling.Curves
             ResultGroupSourceIndices?.Clear();
         }
 
-        private void SetPreviewRequired(string message)
+        private void SetPreviewRequired(string message, bool canSolve = true)
         {
             _previewPending = true;
             _btnOk.Enabled = false;
             ApplyConduitCallout(MaxDevCalloutInfo.None, 0.0);
 
-            _btnPreview.Enabled = true;
-            _btnPreview.TextColor = Colors.Red;
-            _btnPreview.Font = new Font(SystemFont.Bold, _btnPreview.Font.Size);
-
-            _statusSlot.Content = _lblProcessedCount;
-            _lblProcessedCount.Text = message;
+            _lblPendingStatus.Text = message;
+            _btnSolve.Enabled = canSolve;
+            _statusSlot.Content = _solvePendingRow;
             _lblMaxDev.Text = "Max dev: --";
             _lblInflections.Text = "Inflections: --";
             _lblMinRadius.Text = "Min radius: --";
             DimJointTablePending();
         }
 
-        private void ClearPreviewPending(int processedCount, int modifiedCount, double maxDev, bool anyMultiJoined = false)
+        private void ClearPreviewPending(int processedCount, int modifiedCount, double maxDev, bool anyMultiJoined = false, double solveTimeSeconds = -1.0)
         {
             _previewPending = false;
 
-            _btnPreview.Enabled = false;
-            _btnPreview.TextColor = SystemColors.ControlText;
-            _btnPreview.Font = new Font(SystemFont.Default, _btnPreview.Font.Size);
-
             int prec = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision : 4;
             _statusSlot.Content = _lblProcessedCount;
+            string timeSuffix = string.Empty;
+            if (solveTimeSeconds >= 0.0)
+            {
+                string timeText = solveTimeSeconds < 0.05
+                    ? "<0.1"
+                    : solveTimeSeconds.ToString("F1", CultureInfo.InvariantCulture);
+                timeSuffix = $" in {timeText} s";
+            }
             _lblProcessedCount.Text = anyMultiJoined
-                ? $"Modified {modifiedCount}/{processedCount} chain(s) ({_inputCurves.Count} in)."
-                : $"Modified {modifiedCount}/{processedCount} curve(s).";
+                ? $"Modified {modifiedCount}/{processedCount} chain(s) ({_inputCurves.Count} in){timeSuffix}."
+                : $"Modified {modifiedCount}/{processedCount} curve(s){timeSuffix}.";
             _lblMaxDev.Text = $"Max dev: {FormatUtils.FormatForReport(maxDev, prec)}";
         }
 
@@ -1566,8 +1638,10 @@ namespace CADacombs.Commands.Modeling.Curves
             double? radPre = null;
             foreach (var c in _inputCurves)
             {
+                CurveProgressScope.ThrowIfAborted();
                 if (c == null) continue;
                 infPre += c.InflectionPoints()?.Length ?? 0;
+                CurveProgressScope.ThrowIfAborted();
                 double? r = RadiusMinimaMath.GetMinimumRadius(c);
                 if (r.HasValue) radPre = radPre.HasValue ? Math.Min(radPre.Value, r.Value) : r.Value;
             }
@@ -1584,9 +1658,11 @@ namespace CADacombs.Commands.Modeling.Curves
 
             for (int i = 0; i < curves.Count; i++)
             {
+                CurveProgressScope.ThrowIfAborted();
                 Curve c = curves[i];
                 if (c == null) continue;
                 infCount += c.InflectionPoints()?.Length ?? 0;
+                CurveProgressScope.ThrowIfAborted();
                 double? r = RadiusMinimaMath.GetMinimumRadius(c);
                 if (r.HasValue) minRad = minRad.HasValue ? Math.Min(minRad.Value, r.Value) : r.Value;
             }
@@ -1760,7 +1836,7 @@ namespace CADacombs.Commands.Modeling.Curves
                 RhinoApp.WriteLine($"[SmoothJoints] Loaded cached result ({entry.ModifiedCount}/{entry.ProcessedCount} modified, MaxDev={entry.MaxDev:E3}).");
             }
 
-            ClearPreviewPending(entry.ProcessedCount, entry.ModifiedCount, entry.MaxDev, entry.AnyMultiJoined);
+            ClearPreviewPending(entry.ProcessedCount, entry.ModifiedCount, entry.MaxDev, entry.AnyMultiJoined, entry.SolveTimeSeconds);
             UpdateFixedJointTable(_lastInJoints, _lastOutJoints);
 
             ApplyConduitCallout(entry.MaxDevCallout, entry.MaxDev);
@@ -1768,10 +1844,85 @@ namespace CADacombs.Commands.Modeling.Curves
             RhinoDoc.ActiveDoc?.Views.Redraw();
         }
 
+        // INVARIANT: Defer solves by ~30 ms so WPF finishes click/selection state and paints updated controls
+        // before synchronous solving + RhinoApp.Wait() starts (prevents stale/stuck checkboxes on Cancel).
+        private void SchedulePreview(bool autoRun)
+        {
+            if (_isClosingOrClosed) return;
+
+            if (_isUpdatingPreview)
+            {
+                _restartPreviewRequested = true;
+                _restartPreviewAutoRun = _restartPreviewAutoRun && autoRun;
+                return;
+            }
+
+            _scheduledAutoRun = autoRun;
+            _solveDelayTimer.Stop();
+            _solveDelayTimer.Start();
+        }
+
+        private void OnSolveDelayTimerElapsed(object sender, EventArgs e)
+        {
+            _solveDelayTimer.Stop();
+            if (_isClosingOrClosed) return;
+            UpdatePreview(_scheduledAutoRun);
+        }
+
         private bool UpdatePreview(bool autoRun)
         {
+            if (_isClosingOrClosed) return false;
+
+            if (_isUpdatingPreview)
+            {
+                _restartPreviewRequested = true;
+                _restartPreviewAutoRun = _restartPreviewAutoRun && autoRun;
+                return false;
+            }
+
+            _isUpdatingPreview = true;
+            _restartPreviewRequested = false;
+            _restartPreviewAutoRun = true;
+            _abortPreviewForTyping = false;
+            _cancelSolveRequested = false;
+            // INVARIANT: Disable OK and clear DefaultButton/AbortButton during active solves so Enter cannot
+            // commit empty/partial ResultCurves and Esc cancels the solve rather than closing the dialog.
+            _btnOk.Enabled = false;
+            DefaultButton = null;
+            AbortButton = null;
+
+            bool res;
+            try
+            {
+                res = UpdatePreviewCore(autoRun);
+            }
+            finally
+            {
+                _isUpdatingPreview = false;
+                if (!_isClosingOrClosed)
+                {
+                    DefaultButton = _btnOk;
+                    AbortButton = _btnCancel;
+                }
+            }
+
+            if (_isClosingOrClosed)
+                return false;
+
+            if (_restartPreviewRequested && !_cancelSolveRequested)
+            {
+                bool nextAutoRun = _restartPreviewAutoRun;
+                _restartPreviewRequested = false;
+                _restartPreviewAutoRun = true;
+                SchedulePreview(nextAutoRun);
+            }
+
+            return res;
+        }
+
+        private bool UpdatePreviewCore(bool autoRun)
+        {
             SyncConduitSettings();
-            EnsureBaselineMetrics();
 
             DisposePreviousResults();
             MaxDeviation = 0.0;
@@ -1782,6 +1933,58 @@ namespace CADacombs.Commands.Modeling.Curves
 
             if (showOriginal)
             {
+                if (!_hasBaselineMetrics)
+                {
+                    _progressBar.MaxValue = Math.Max(1, _inputCurves.Count * ProgressStepsPerChain);
+                    _progressBar.Value = 0;
+                    _statusSlot.Content = _solvingRow;
+                    RhinoApp.Wait();
+
+                    var baseSw = System.Diagnostics.Stopwatch.StartNew();
+                    long baseLastPumpMs = 0;
+                    bool baseCancelled = false;
+                    using (var baseEsc = new EscapeTracker())
+                    {
+                        bool ShouldAbortBaseline()
+                        {
+                            long nowMs = baseSw.ElapsedMilliseconds;
+                            if (nowMs - baseLastPumpMs >= 45)
+                            {
+                                baseLastPumpMs = nowMs;
+                                if (!_isClosingOrClosed)
+                                    RhinoApp.Wait();
+                            }
+                            return _isClosingOrClosed || _restartPreviewRequested || _abortPreviewForTyping ||
+                                   _cancelSolveRequested || baseEsc.IsCanceled;
+                        }
+
+                        try
+                        {
+                            using (CurveProgressScope.Push(null, ShouldAbortBaseline))
+                            {
+                                EnsureBaselineMetrics();
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            baseCancelled = true;
+                        }
+
+                        if (baseCancelled || _isClosingOrClosed || _restartPreviewRequested || _abortPreviewForTyping ||
+                            _cancelSolveRequested || baseEsc.IsCanceled)
+                        {
+                            if (_isClosingOrClosed || _restartPreviewRequested || _abortPreviewForTyping)
+                                return false;
+                            RhinoApp.WriteLine("Calculation cancelled by user.");
+                            SetPreviewRequired("Cancelled.");
+                            HasChanges = false;
+                            _btnOk.Enabled = false;
+                            RhinoDoc.ActiveDoc?.Views.Redraw();
+                            return false;
+                        }
+                    }
+                }
+
                 if (!_previewCache.TryGetValue(OriginalCacheKey, out var origEntry))
                 {
                     var origCopies = new List<Curve>(_inputCurves.Count);
@@ -1804,6 +2007,7 @@ namespace CADacombs.Commands.Modeling.Curves
                         MaxDevCallout = MaxDevCalloutInfo.None,
                         ProcessedCount = _inputCurves.Count,
                         ModifiedCount = 0,
+                        SolveTimeSeconds = -1.0,
                         OutJoints = _baselineInJoints,
                         OutStats = _baselineInStats,
                         InfPost = _baselineInfPre,
@@ -1820,7 +2024,7 @@ namespace CADacombs.Commands.Modeling.Curves
 
             if (!ValidateTolerances())
             {
-                SetPreviewRequired("Invalid tolerance entered.");
+                SetPreviewRequired("Invalid tolerance.", canSolve: false);
                 return false;
             }
 
@@ -1832,13 +2036,66 @@ namespace CADacombs.Commands.Modeling.Curves
                 return true;
             }
 
+            // Show progress bar + Cancel button immediately BEFORE baseline analysis or chain solving begins
             ResultCurves = new List<Curve>();
             CurveWasModified = new List<bool>();
             ResultGroupSourceIndices = new List<List<int>>();
 
+            _progressBar.MaxValue = Math.Max(1, _inputCurves.Count * ProgressStepsPerChain);
+            _progressBar.Value = 0;
+            _statusSlot.Content = _solvingRow;
+            RhinoApp.Wait();
+
             bool success = true;
+            bool abortedForRestartOrTyping = false;
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            double timeoutMs = GetPreviewTimeoutSec() * 1000.0;
+            long lastUiPumpMs = 0;
+
+            if (!_hasBaselineMetrics)
+            {
+                using (var baseEsc = new EscapeTracker())
+                {
+                    bool ShouldAbortBaseline()
+                    {
+                        long nowMs = sw.ElapsedMilliseconds;
+                        if (nowMs - lastUiPumpMs >= 45)
+                        {
+                            lastUiPumpMs = nowMs;
+                            if (!_isClosingOrClosed)
+                                RhinoApp.Wait();
+                        }
+                        return _isClosingOrClosed || _restartPreviewRequested || _abortPreviewForTyping ||
+                               _cancelSolveRequested || baseEsc.IsCanceled;
+                    }
+
+                    bool baseAborted = false;
+                    try
+                    {
+                        using (CurveProgressScope.Push(null, ShouldAbortBaseline))
+                        {
+                            EnsureBaselineMetrics();
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        baseAborted = true;
+                    }
+
+                    if (baseAborted || _isClosingOrClosed || _restartPreviewRequested || _abortPreviewForTyping ||
+                        _cancelSolveRequested || baseEsc.IsCanceled)
+                    {
+                        if (_isClosingOrClosed || _restartPreviewRequested || _abortPreviewForTyping)
+                            return false;
+                        RhinoApp.WriteLine("Calculation cancelled by user.");
+                        SetPreviewRequired("Cancelled.");
+                        HasChanges = false;
+                        _btnOk.Enabled = false;
+                        DisposePreviousResults();
+                        RhinoDoc.ActiveDoc?.Views.Redraw();
+                        return false;
+                    }
+                }
+            }
 
             int continuityMode = _ddContinuity.SelectedIndex;
             double minKink = double.Parse(_txtMinKink.Text);
@@ -1863,9 +2120,8 @@ namespace CADacombs.Commands.Modeling.Curves
             List<CurveChainGroup> chainGroups = CurveConnectLogic.BuildChainedCurveGroups(
                 _inputCurves, joinCurves, maxJoinGap, minKink, docAbsTol);
 
-            _progressBar.MaxValue = Math.Max(1, chainGroups.Count);
+            _progressBar.MaxValue = Math.Max(1, chainGroups.Count * ProgressStepsPerChain);
             _progressBar.Value = 0;
-            _statusSlot.Content = _progressBar;
 
             try
             {
@@ -1877,17 +2133,17 @@ namespace CADacombs.Commands.Modeling.Curves
 
                     foreach (CurveChainGroup grp in chainGroups)
                     {
-                        if (escape.IsCanceled)
+                        if (_isClosingOrClosed || _restartPreviewRequested || _abortPreviewForTyping)
                         {
-                            RhinoApp.WriteLine("Calculation cancelled by user.");
-                            SetPreviewRequired("Calculation cancelled.");
+                            abortedForRestartOrTyping = true;
                             success = false;
                             break;
                         }
 
-                        if (autoRun && sw.ElapsedMilliseconds > timeoutMs)
+                        if (_cancelSolveRequested || escape.IsCanceled)
                         {
-                            SetPreviewRequired("Timed out. Click Preview.");
+                            RhinoApp.WriteLine("Calculation cancelled by user.");
+                            SetPreviewRequired("Cancelled.");
                             success = false;
                             break;
                         }
@@ -1904,72 +2160,136 @@ namespace CADacombs.Commands.Modeling.Curves
                                 $"--- Previewing Chain {processed + 1} ({grp.Segments.Count} segment(s) from {grp.SourceIndices.Count} input curve(s)) ---");
                         }
 
+                        int chainIdxSnapshot = processed;
+
+                        void ReportChainProgress(double frac)
+                        {
+                            if (_isClosingOrClosed) return;
+                            long nowMs = sw.ElapsedMilliseconds;
+                            int targetVal = Math.Min(
+                                _progressBar.MaxValue,
+                                chainIdxSnapshot * ProgressStepsPerChain +
+                                (int)(Math.Max(0.0, Math.Min(1.0, frac)) * ProgressStepsPerChain));
+                            if (targetVal > _progressBar.Value)
+                                _progressBar.Value = targetVal;
+                            if (nowMs - lastUiPumpMs >= 45)
+                            {
+                                lastUiPumpMs = nowMs;
+                                RhinoApp.Wait();
+                            }
+                        }
+
+                        bool ShouldAbortChain()
+                        {
+                            long nowMs = sw.ElapsedMilliseconds;
+                            if (nowMs - lastUiPumpMs >= 45)
+                            {
+                                lastUiPumpMs = nowMs;
+                                if (!_isClosingOrClosed)
+                                    RhinoApp.Wait();
+                            }
+                            if (_isClosingOrClosed || _restartPreviewRequested || _abortPreviewForTyping)
+                                return true;
+                            if (_cancelSolveRequested || escape.IsCanceled)
+                                return true;
+                            return false;
+                        }
+
                         Curve solved = null;
                         bool wasSolvedModified = false;
 
-                        if (!forceAssemble && singleOrig is PolyCurve origPc)
+                        try
                         {
-                            Curve pcRes = PolyCurveSmoothingSolver.Solve(
-                                origPc,
-                                continuityMode: continuityMode,
-                                minKinkAngle: minKink,
-                                skipAngleTolDeg: skipAng,
-                                skipCurvTolPct: skipCurv,
-                                devTol: devTol,
-                                skipIfAlreadyAtContinuity: skipAtCont,
-                                limitCrvDev: limitDev,
-                                lineMode: lineMode,
-                                arcMode: arcMode,
-                                nurbsMode: nurbsMode,
-                                incrAsNeeded: incr,
-                                preventExtraInflections: prevInf,
-                                preserveInternalContinuity: presInt,
-                                maxInternalContinuity: maxInt,
-                                preserveOpenEnds: openEnds,
-                                posTol: posTol,
-                                globalRefCurve: null,
-                                globalDevTol: double.MaxValue,
-                                debug: debug);
-
-                            if (pcRes != null && !ReferenceEquals(pcRes, origPc))
+                            using (CurveProgressScope.Push(ReportChainProgress, ShouldAbortChain))
                             {
-                                solved = pcRes;
-                                wasSolvedModified = true;
+                                if (!forceAssemble && singleOrig is PolyCurve origPc)
+                                {
+                                    Curve pcRes = PolyCurveSmoothingSolver.Solve(
+                                        origPc,
+                                        continuityMode: continuityMode,
+                                        minKinkAngle: minKink,
+                                        skipAngleTolDeg: skipAng,
+                                        skipCurvTolPct: skipCurv,
+                                        devTol: devTol,
+                                        skipIfAlreadyAtContinuity: skipAtCont,
+                                        limitCrvDev: limitDev,
+                                        lineMode: lineMode,
+                                        arcMode: arcMode,
+                                        nurbsMode: nurbsMode,
+                                        incrAsNeeded: incr,
+                                        preventExtraInflections: prevInf,
+                                        preserveInternalContinuity: presInt,
+                                        maxInternalContinuity: maxInt,
+                                        preserveOpenEnds: openEnds,
+                                        posTol: posTol,
+                                        globalRefCurve: null,
+                                        globalDevTol: double.MaxValue,
+                                        debug: debug);
+
+                                    if (pcRes != null && !ReferenceEquals(pcRes, origPc))
+                                    {
+                                        solved = pcRes;
+                                        wasSolvedModified = true;
+                                    }
+                                }
+                                else
+                                {
+                                    var chainRes = PolyCurveSmoothingSolver.SolveSegmentChain(
+                                        grp.Segments,
+                                        isClosedLoop: grp.IsClosedLoop,
+                                        forceAssembleResult: forceAssemble,
+                                        continuityMode: continuityMode,
+                                        minKinkAngle: minKink,
+                                        skipAngleTolDeg: skipAng,
+                                        skipCurvTolPct: skipCurv,
+                                        devTol: devTol,
+                                        skipIfAlreadyAtContinuity: skipAtCont,
+                                        limitCrvDev: limitDev,
+                                        lineMode: lineMode,
+                                        arcMode: arcMode,
+                                        nurbsMode: nurbsMode,
+                                        incrAsNeeded: incr,
+                                        preventExtraInflections: prevInf,
+                                        preserveInternalContinuity: presInt,
+                                        maxInternalContinuity: maxInt,
+                                        preserveOpenEnds: openEnds,
+                                        posTol: posTol,
+                                        debug: debug);
+
+                                    if (chainRes.Modified && chainRes.Result != null)
+                                    {
+                                        solved = chainRes.Result;
+                                        wasSolvedModified = true;
+                                    }
+                                    else
+                                    {
+                                        chainRes.Result?.Dispose();
+                                    }
+                                }
                             }
                         }
-                        else
+                        catch (OperationCanceledException)
                         {
-                            var chainRes = PolyCurveSmoothingSolver.SolveSegmentChain(
-                                grp.Segments,
-                                isClosedLoop: grp.IsClosedLoop,
-                                forceAssembleResult: forceAssemble,
-                                continuityMode: continuityMode,
-                                minKinkAngle: minKink,
-                                skipAngleTolDeg: skipAng,
-                                skipCurvTolPct: skipCurv,
-                                devTol: devTol,
-                                skipIfAlreadyAtContinuity: skipAtCont,
-                                limitCrvDev: limitDev,
-                                lineMode: lineMode,
-                                arcMode: arcMode,
-                                nurbsMode: nurbsMode,
-                                incrAsNeeded: incr,
-                                preventExtraInflections: prevInf,
-                                preserveInternalContinuity: presInt,
-                                maxInternalContinuity: maxInt,
-                                preserveOpenEnds: openEnds,
-                                posTol: posTol,
-                                debug: debug);
+                            solved?.Dispose();
+                            solved = null;
+                            wasSolvedModified = false;
+                        }
 
-                            if (chainRes.Modified && chainRes.Result != null)
-                            {
-                                solved = chainRes.Result;
-                                wasSolvedModified = true;
-                            }
-                            else
-                            {
-                                chainRes.Result?.Dispose();
-                            }
+                        if (_isClosingOrClosed || _restartPreviewRequested || _abortPreviewForTyping)
+                        {
+                            solved?.Dispose();
+                            abortedForRestartOrTyping = true;
+                            success = false;
+                            break;
+                        }
+
+                        if (_cancelSolveRequested || escape.IsCanceled)
+                        {
+                            solved?.Dispose();
+                            RhinoApp.WriteLine("Calculation cancelled by user.");
+                            SetPreviewRequired("Cancelled.");
+                            success = false;
+                            break;
                         }
 
                         if (wasSolvedModified && solved != null)
@@ -2021,16 +2341,88 @@ namespace CADacombs.Commands.Modeling.Curves
                         }
 
                         processed++;
-                        _progressBar.Value = Math.Min(_progressBar.MaxValue, processed);
-                        RhinoApp.Wait();
+                        _progressBar.Value = Math.Min(_progressBar.MaxValue, processed * ProgressStepsPerChain);
+                        if (sw.ElapsedMilliseconds - lastUiPumpMs >= 45)
+                        {
+                            lastUiPumpMs = sw.ElapsedMilliseconds;
+                            RhinoApp.Wait();
+                        }
+                    }
+
+                    // INVARIANT: Re-check abort/close/typing flags after the final chain's RhinoApp.Wait() pump
+                    // and run post-solve metrics inside CurveProgressScope so late cancellations never commit stale
+                    // cache entries, re-enable OK during typing debounce, or write to a disposed cache after OnClosed.
+                    if (success)
+                    {
+                        if (_isClosingOrClosed || _restartPreviewRequested || _abortPreviewForTyping)
+                        {
+                            abortedForRestartOrTyping = true;
+                            success = false;
+                        }
+                        else if (_cancelSolveRequested || escape.IsCanceled)
+                        {
+                            RhinoApp.WriteLine("Calculation cancelled by user.");
+                            SetPreviewRequired("Cancelled.");
+                            success = false;
+                        }
+                    }
+
+                    JointStats outJoints = null;
+                    CurveStats outStats = null;
+                    int infPost = 0;
+                    double? radPost = null;
+                    if (success)
+                    {
+                        bool ShouldAbortPostAnalysis()
+                        {
+                            long nowMs = sw.ElapsedMilliseconds;
+                            if (nowMs - lastUiPumpMs >= 45)
+                            {
+                                lastUiPumpMs = nowMs;
+                                if (!_isClosingOrClosed)
+                                    RhinoApp.Wait();
+                            }
+                            return _isClosingOrClosed || _restartPreviewRequested || _abortPreviewForTyping ||
+                                   _cancelSolveRequested || escape.IsCanceled;
+                        }
+
+                        bool postAborted = false;
+                        try
+                        {
+                            using (CurveProgressScope.Push(null, ShouldAbortPostAnalysis))
+                            {
+                                outJoints = JointStats.Analyze(ResultCurves);
+                                outStats = CurveStats.Analyze(ResultCurves);
+                                EvaluateCurveSetMetrics(ResultCurves, out infPost, out radPost);
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            postAborted = true;
+                        }
+
+                        if (postAborted || _isClosingOrClosed || _restartPreviewRequested || _abortPreviewForTyping ||
+                            _cancelSolveRequested || escape.IsCanceled)
+                        {
+                            if (_isClosingOrClosed || _restartPreviewRequested || _abortPreviewForTyping)
+                            {
+                                abortedForRestartOrTyping = true;
+                            }
+                            else
+                            {
+                                RhinoApp.WriteLine("Calculation cancelled by user.");
+                                SetPreviewRequired("Cancelled.");
+                            }
+                            success = false;
+                        }
                     }
 
                     if (success)
                     {
-                        var outJoints = JointStats.Analyze(ResultCurves);
-                        var outStats = CurveStats.Analyze(ResultCurves);
-                        EvaluateCurveSetMetrics(ResultCurves, out int infPost, out double? radPost);
                         bool hasChanges = modified > 0;
+
+                        sw.Stop();
+                        double solveTimeSec = sw.Elapsed.TotalSeconds;
 
                         var winningCallout = MaxDeviation > RhinoMath.ZeroTolerance ? _activeMaxDevCallout : MaxDevCalloutInfo.None;
 
@@ -2044,6 +2436,7 @@ namespace CADacombs.Commands.Modeling.Curves
                             MaxDevCallout = winningCallout,
                             ProcessedCount = processed,
                             ModifiedCount = modified,
+                            SolveTimeSeconds = solveTimeSec,
                             OutJoints = outJoints,
                             OutStats = outStats,
                             InfPost = infPost,
@@ -2065,7 +2458,7 @@ namespace CADacombs.Commands.Modeling.Curves
                         HasChanges = hasChanges;
                         _btnOk.Enabled = HasChanges;
 
-                        ClearPreviewPending(processed, modified, MaxDeviation, anyMultiJoined);
+                        ClearPreviewPending(processed, modified, MaxDeviation, anyMultiJoined, solveTimeSec);
                         UpdateFixedJointTable(_lastInJoints, _lastOutJoints);
                         ApplyConduitCallout(winningCallout, MaxDeviation);
                     }
@@ -2083,10 +2476,16 @@ namespace CADacombs.Commands.Modeling.Curves
                     chainGroups[i]?.Dispose();
             }
 
-            _statusSlot.Content = _lblProcessedCount;
+            if (_isClosingOrClosed)
+                return false;
 
-            _conduit.PreviewCurves = ResultCurves;
-            RhinoDoc.ActiveDoc?.Views.Redraw();
+            if (!abortedForRestartOrTyping)
+            {
+                if (success)
+                    _statusSlot.Content = _lblProcessedCount;
+                _conduit.PreviewCurves = ResultCurves;
+                RhinoDoc.ActiveDoc?.Views.Redraw();
+            }
             return success;
         }
 
@@ -2136,11 +2535,12 @@ namespace CADacombs.Commands.Modeling.Curves
             sb.AppendLine($"Doc      : AbsTol={docAbsTol:G} | AngleTol={docAngTol:G} deg | Units={units} | InputCurves={_inputCurves.Count}");
             sb.AppendLine($"Main     : Mode={(_rblState.SelectedKey == "On" ? "Apply" : "Original")} | Continuity={SafeName(contNames, _ddContinuity.SelectedIndex)} | OpenEnds={SafeName(openEndNames, _ddOpenEnds.SelectedIndex)} | MinKink={_txtMinKink.Text} deg");
             sb.AppendLine($"Segments : Lines={SafeName(lineModeNames, _ddLineMode.SelectedIndex)} | Arcs={SafeName(arcModeNames, _ddArcMode.SelectedIndex)} | NURBS={SafeName(nurbsModeNames, _ddNurbsMode.SelectedIndex)}");
-            sb.AppendLine($"MaxDistDv: {OnOff(_chkLimitDev)} (DevTol={_txtDevTol.Text}) | JoinCurves={OnOff(_chkJoinCurves)} (MaxGap={_txtMaxGap.Text}) | DeleteInput={OnOff(_chkDeleteInput)} (DupAttr={OnOff(_chkDuplicateAttributes)}) | Thk={GetPreviewThickness()} | T/O={GetPreviewTimeoutSec()}s");
+            sb.AppendLine($"MaxDistDv: {OnOff(_chkLimitDev)} (DevTol={_txtDevTol.Text}) | JoinCurves={OnOff(_chkJoinCurves)} (MaxGap={_txtMaxGap.Text}) | DeleteInput={OnOff(_chkDeleteInput)} (DupAttr={OnOff(_chkDuplicateAttributes)})");
             sb.AppendLine($"More     : Incr={incrNames[incrIdx]} | RejectInflections={OnOff(_chkPreventInflections)} | PreserveKnotCont={OnOff(_chkPreserveInternalCont)} (thru {(_rbIntG3.Checked ? "G3" : "G2")})");
+            sb.AppendLine($"           SkipAtCont={OnOff(_chkSkipAtCont)} (Pos={_txtPosTol.Text}, Ang={_txtAngleTol.Text} deg, Curv={_txtCurvTol.Text}%)");
             string[] pinModeNames = { "All", "UnmetFallback", "Off" };
-            sb.AppendLine($"           SkipAtCont={OnOff(_chkSkipAtCont)} (Pos={_txtPosTol.Text}, Ang={_txtAngleTol.Text} deg, Curv={_txtCurvTol.Text}%) | Clipboard={OnOff(_chkReportToClipboard)} | DebugLog={OnOff(_chkDebug)}");
-            sb.AppendLine($"Overlays : ContinuityDots=Joint:{SafeName(pinModeNames, _ddJointPins.SelectedIndex)},InternalKnots:{OnOff(_chkInternalKnotDots)} | MaxDevCallout={OnOff(_chkShowMaxDevCallout)} | CtrlPolygons={OnOff(_chkShowControlPolygons)}");
+            sb.AppendLine($"Preview  : Thk={GetPreviewThickness()} | ContinuityDots=Joint:{SafeName(pinModeNames, _ddJointPins.SelectedIndex)},InternalKnots:{OnOff(_chkInternalKnotDots)} | MaxDevCallout={OnOff(_chkShowMaxDevCallout)} | CtrlPolygons={OnOff(_chkShowControlPolygons)}");
+            sb.AppendLine($"Utility  : Clipboard={OnOff(_chkReportToClipboard)} | DebugLog={OnOff(_chkDebug)}");
             string maxLocNote = _activeMaxDevCallout.IsValid
                 ? $" | MaxDevAt=Crv#{_activeMaxDevCallout.CurveIndex + 1} ({_activeMaxDevCallout.PreviewPoint.X:F3},{_activeMaxDevCallout.PreviewPoint.Y:F3},{_activeMaxDevCallout.PreviewPoint.Z:F3})"
                 : string.Empty;
@@ -2218,7 +2618,6 @@ namespace CADacombs.Commands.Modeling.Curves
                 SmoothCrvJointsOptions.SkipCurvTolPct = crvVal;
 
             SmoothCrvJointsOptions.PreviewThickness = GetPreviewThickness();
-            SmoothCrvJointsOptions.AutoPreviewTimeout = GetPreviewTimeoutSec();
             SmoothCrvJointsOptions.JointPinMode = Math.Max(0, Math.Min(2, _ddJointPins.SelectedIndex));
             SmoothCrvJointsOptions.ShowInternalKnotDots = _chkInternalKnotDots.Checked ?? true;
             SmoothCrvJointsOptions.ShowMaxDevCallout = _chkShowMaxDevCallout.Checked ?? true;
@@ -2237,12 +2636,15 @@ namespace CADacombs.Commands.Modeling.Curves
 
         private void OnOkClicked(object sender, EventArgs e)
         {
+            // INVARIANT: Never commit while UpdatePreview is active (ResultCurves is cleared/partial mid-solve).
+            if (_isUpdatingPreview || _isClosingOrClosed) return;
             if (!ValidateTolerances())
             {
                 RhinoApp.WriteLine("Invalid tolerances entered. Please wait for validation or correct them.");
                 return;
             }
 
+            _solveDelayTimer?.Stop();
             if (_previewPending)
             {
                 bool success = UpdatePreview(false);
@@ -2255,16 +2657,26 @@ namespace CADacombs.Commands.Modeling.Curves
 
         protected override void OnClosed(EventArgs e)
         {
+            _isClosingOrClosed = true;
+            _restartPreviewRequested = false;
+
             if (_typingTimer != null)
             {
                 _typingTimer.Stop();
                 _typingTimer.Dispose();
             }
 
+            if (_solveDelayTimer != null)
+            {
+                _solveDelayTimer.Stop();
+                _solveDelayTimer.Dispose();
+            }
+
             _conduit.Enabled = false;
             _conduit.PreviewCurves = null;
             ApplyConduitCallout(MaxDevCalloutInfo.None, 0.0);
 
+            // INVARIANT: Dispose native preview curves on cancel-close so dialog cleanup is self-contained.
             if (Result != true)
             {
                 DisposePreviousResults();

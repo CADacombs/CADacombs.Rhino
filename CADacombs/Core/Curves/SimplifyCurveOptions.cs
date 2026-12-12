@@ -73,8 +73,6 @@ namespace CADacombs.Core.Curves
         public static bool DuplicateAttributes { get; set; } = true;
 
         public static int PreviewThickness { get; set; } = 5;
-        // Solve timeout in seconds (0 = no limit, default 10)
-        public static int AutoPreviewTimeout { get; set; } = 10;
 
         // Viewport diagnostic overlay options (0 = All, 1 = Unmet / fallback, 2 = Off)
         public static int JointPinMode { get; set; } = 0;
@@ -195,7 +193,6 @@ namespace CADacombs.Core.Curves
             DuplicateAttributes = true;
 
             PreviewThickness = 5;
-            AutoPreviewTimeout = 10;
             JointPinMode = 0;
             ShowInternalKnotDots = true;
             ShowMaxDevCallout = true;
@@ -275,7 +272,7 @@ namespace CADacombs.Core.Curves
             DuplicateAttributes = settings.GetBool("SimpCrv_DuplicateAttributes", DuplicateAttributes);
 
             PreviewThickness = Math.Max(1, Math.Min(100, settings.GetInteger("SimpCrv_PreviewThickness", PreviewThickness)));
-            AutoPreviewTimeout = Math.Max(0, Math.Min(300, settings.GetInteger("SimpCrv_AutoPreviewTimeout", AutoPreviewTimeout)));
+
             JointPinMode = Math.Max(0, Math.Min(2, settings.GetInteger("SimpCrv_JointPinMode", JointPinMode)));
             ShowInternalKnotDots = settings.GetBool("SimpCrv_ShowInternalKnotDots", ShowInternalKnotDots);
             ShowMaxDevCallout = settings.GetBool("SimpCrv_ShowMaxDevCallout", ShowMaxDevCallout);
@@ -335,7 +332,7 @@ namespace CADacombs.Core.Curves
             settings.SetBool("SimpCrv_DuplicateAttributes", DuplicateAttributes);
 
             settings.SetInteger("SimpCrv_PreviewThickness", PreviewThickness);
-            settings.SetInteger("SimpCrv_AutoPreviewTimeout", AutoPreviewTimeout);
+
             settings.SetInteger("SimpCrv_JointPinMode", JointPinMode);
             settings.SetBool("SimpCrv_ShowInternalKnotDots", ShowInternalKnotDots);
             settings.SetBool("SimpCrv_ShowMaxDevCallout", ShowMaxDevCallout);

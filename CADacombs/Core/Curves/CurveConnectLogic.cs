@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using Rhino;
@@ -125,10 +125,12 @@ namespace CADacombs.Core.Curves
             return -1;
         }
 
+        // INVARIANT: Keep TryConnectOwnEnds as a single unambiguous overload so reflection callers
+        // (such as T34_ConnectCrv_PickTrimSelfCloseAndJoinTol using GetMethod("TryConnectOwnEnds"))
+        // never hit AmbiguousMatchException. Put new parameter variants on TryConnectOwnEndsWithFallback.
         /// <summary>
-        /// Connects the two open ends (Start and End) of a single open PolyCurve or PolylineCurve
-        /// without converting segment types. When closeIfWithinJoinTol is true and the connected ends
-        /// meet within joinTol, ensures the resulting PolyCurve / PolylineCurve is closed.
+        /// Backward-compatible entry point: connects the two open ends (Start and End) of a single open
+        /// PolyCurve or PolylineCurve without converting segment types (with closest-point fallback enabled).
         /// </summary>
         public static bool TryConnectOwnEnds(
             Curve crv,
@@ -138,6 +140,35 @@ namespace CADacombs.Core.Curves
             Point3d? pickPt2,
             bool closeIfWithinJoinTol,
             double joinTol,
+            out Curve outCurve,
+            out double initGap,
+            out double residualGap,
+            out bool wasClosed,
+            out string logMessage,
+            bool debug = false)
+        {
+            return TryConnectOwnEndsWithFallback(
+                crv, tolerance, maxExcursionLimit, pickPt1, pickPt2,
+                closeIfWithinJoinTol, joinTol,
+                allowClosestPointFallback: true,
+                out outCurve, out initGap, out residualGap, out wasClosed, out logMessage, debug);
+        }
+
+        /// <summary>
+        /// Connects the two open ends (Start and End) of a single open PolyCurve or PolylineCurve
+        /// without converting segment types. When closeIfWithinJoinTol is true and the connected ends
+        /// meet within joinTol, ensures the resulting PolyCurve / PolylineCurve is closed.
+        /// When allowClosestPointFallback is false, fails without modifying the curve if the ends do not intersect.
+        /// </summary>
+        public static bool TryConnectOwnEndsWithFallback(
+            Curve crv,
+            double tolerance,
+            double maxExcursionLimit,
+            Point3d? pickPt1,
+            Point3d? pickPt2,
+            bool closeIfWithinJoinTol,
+            double joinTol,
+            bool allowClosestPointFallback,
             out Curve outCurve,
             out double initGap,
             out double residualGap,
@@ -239,6 +270,7 @@ namespace CADacombs.Core.Curves
                     pickPtB: pickEnd,
                     trimByPick: false,
                     excludePoint: excludeSharedJoint,
+                    allowClosestPointFallback: allowClosestPointFallback,
                     out Curve newFirst,
                     out Curve newLast,
                     out _,
@@ -248,6 +280,11 @@ namespace CADacombs.Core.Curves
                 logMessage = connLog;
                 if (!ok || newFirst == null || newLast == null)
                 {
+                    if (!allowClosestPointFallback &&
+                        string.Equals(logMessage, "Curves do not intersect.", StringComparison.Ordinal))
+                    {
+                        logMessage = "Polycurve ends do not intersect.";
+                    }
                     newFirst?.Dispose();
                     newLast?.Dispose();
                     return false;
@@ -497,14 +534,13 @@ namespace CADacombs.Core.Curves
                 pickPtA: null, pickPtB: null,
                 trimByPick: false,
                 excludePoint: null,
+                allowClosestPointFallback: true,
                 out outA, out outB, out residualGap, out _, debug: false);
         }
 
         /// <summary>
-        /// Extends and/or trims crvA (at modT1A) and crvB (at modT1B) to their intersection or
-        /// 3D closest approach without converting curve types (LineCurve, ArcCurve, PolylineCurve, NurbsCurve).
-        /// When pickPtA and/or pickPtB are supplied (interactive command mode), intersections are scored
-        /// by arc length from the pick points and split trimming keeps the side clicked by the user.
+        /// Backward-compatible overload: extends and/or trims crvA (at modT1A) and crvB (at modT1B)
+        /// to their intersection or 3D closest approach without converting curve types (closest-point fallback enabled).
         /// </summary>
         public static bool TryConnectCurveEnds(
             Curve crvA,
@@ -527,6 +563,38 @@ namespace CADacombs.Core.Curves
                 pickPtA, pickPtB,
                 trimByPick: true,
                 excludePoint: null,
+                allowClosestPointFallback: true,
+                out outA, out outB, out residualGap, out logMessage, debug);
+        }
+
+        /// <summary>
+        /// Extends and/or trims crvA (at modT1A) and crvB (at modT1B) to their intersection (or, when
+        /// allowClosestPointFallback is true, 3D closest approach) without converting curve types.
+        /// When allowClosestPointFallback is false, fails without extending or trimming if no intersection is found.
+        /// </summary>
+        public static bool TryConnectCurveEndsWithFallback(
+            Curve crvA,
+            bool modT1A,
+            Curve crvB,
+            bool modT1B,
+            double tolerance,
+            double maxExcursionLimit,
+            Point3d? pickPtA,
+            Point3d? pickPtB,
+            bool allowClosestPointFallback,
+            out Curve outA,
+            out Curve outB,
+            out double residualGap,
+            out string logMessage,
+            bool debug = false)
+        {
+            return TryConnectCurveEndsCore(
+                crvA, modT1A, crvB, modT1B,
+                tolerance, maxExcursionLimit,
+                pickPtA, pickPtB,
+                trimByPick: true,
+                excludePoint: null,
+                allowClosestPointFallback: allowClosestPointFallback,
                 out outA, out outB, out residualGap, out logMessage, debug);
         }
 
@@ -541,6 +609,7 @@ namespace CADacombs.Core.Curves
             Point3d? pickPtB,
             bool trimByPick,
             Point3d? excludePoint,
+            bool allowClosestPointFallback,
             out Curve outA,
             out Curve outB,
             out double residualGap,
@@ -702,7 +771,13 @@ namespace CADacombs.Core.Curves
                 if (debug)
                 {
                     RhinoApp.WriteLine(
-                        $"[ConnectCrv] Found={foundTarget} (Intersection={foundIntersection}) | InitGap={initGap:G6} | ExtUsed=({extUsedA:G5}, {extUsedB:G5})");
+                        $"[ConnectCrv] Found={foundTarget} (Intersection={foundIntersection}, Fallback={allowClosestPointFallback}) | InitGap={initGap:G6} | ExtUsed=({extUsedA:G5}, {extUsedB:G5})");
+                }
+
+                if (!allowClosestPointFallback && !foundIntersection)
+                {
+                    logMessage = "Curves do not intersect.";
+                    return false;
                 }
 
                 if (!foundTarget || !targetA.IsValid || !targetB.IsValid)
@@ -747,6 +822,25 @@ namespace CADacombs.Core.Curves
                 {
                     candA = PlanarityLockUtils.EnforceStrictPlanarity(candA, sharedPlane);
                     candB = PlanarityLockUtils.EnforceStrictPlanarity(candB, sharedPlane);
+                }
+
+                // INVARIANT: Reject no-op closest-point results where neither curve actually changed
+                // (for example, diverging curves whose ClosestPoints clamp to the untouched opposite ends,
+                // which would otherwise trick GetMinEndpointDistance into seeing the fixed-end distance < initGap).
+                bool DidCurveChange(Curve orig, Curve cand)
+                {
+                    if (orig.PointAtStart.DistanceTo(cand.PointAtStart) > RhinoMath.ZeroTolerance) return true;
+                    if (orig.PointAtEnd.DistanceTo(cand.PointAtEnd) > RhinoMath.ZeroTolerance) return true;
+                    if (Math.Abs(orig.GetLength() - cand.GetLength()) > RhinoMath.ZeroTolerance) return true;
+                    return false;
+                }
+
+                if (!DidCurveChange(crvA, candA) && !DidCurveChange(crvB, candB))
+                {
+                    candA.Dispose();
+                    candB.Dispose();
+                    logMessage = "Curves could not be brought closer (they may be parallel or diverging).";
+                    return false;
                 }
 
                 double finalGap;
@@ -1792,6 +1886,8 @@ namespace CADacombs.Core.Curves
             double docAbsTol)
         {
             var subPc = new PolyCurve();
+            bool hasArcSegment = false;
+            double arcCheckTol = Math.Max(docAbsTol, 1e-6);
             for (int i = 0; i < count; i++)
             {
                 Curve s = segs[startIdx + i];
@@ -1800,24 +1896,28 @@ namespace CADacombs.Core.Curves
                     subPc.Dispose();
                     return null;
                 }
+                if (s is ArcCurve || (!s.IsLinear(arcCheckTol) && s.IsArc(arcCheckTol)))
+                    hasArcSegment = true;
             }
 
             try
             {
-                // 1. Line fit (accept within max(lineTol, distTol) when collapsing micro-slivers)
-                double effLineTol = Math.Max(lineTol, distTol);
-                bool savedRatio = ConvertToLineOptions.TolByRatio;
-                ConvertToLineOptions.TolByRatio = false;
-                try
+                // INVARIANT: Never read static ConvertToLineOptions (TolByRatio / ProcessArcs) from micro-sliver
+                // absorption, and skip loose-distTol line collapse whenever any merged segment is already an arc
+                // so Arc/Bezier fitting preserves curvature instead of flattening shallow arcs into lines.
+                if (!hasArcSegment)
                 {
-                    var lineRes = ConvertToLineLogic.GetLineCurve(subPc, Math.Min(docAbsTol, effLineTol), effLineTol, 0.0);
+                    double effLineTol = Math.Max(lineTol, distTol);
+                    var lineRes = ConvertToLineLogic.GetLineCurve(
+                        subPc,
+                        Math.Min(docAbsTol, effLineTol),
+                        overrideDevTol: effLineTol,
+                        overrideMinLen: 0.0,
+                        overrideTolByRatio: false,
+                        overrideProcessArcs: false);
                     if (lineRes.lineCurve != null && lineRes.deviation <= distTol)
                         return lineRes.lineCurve;
                     lineRes.lineCurve?.Dispose();
-                }
-                finally
-                {
-                    ConvertToLineOptions.TolByRatio = savedRatio;
                 }
 
                 // 2. Arc fit

@@ -1,5 +1,6 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using Rhino;
 using Rhino.Commands;
 using Rhino.DocObjects;
@@ -7,6 +8,7 @@ using Rhino.Geometry;
 using Rhino.Input;
 using Rhino.Input.Custom;
 using Rhino.UI;
+using CADacombs.Core;
 using CADacombs.Core.Curves;
 using CADacombs.Core.Reporting;
 
@@ -207,104 +209,162 @@ namespace CADacombs.Commands.Modeling.Curves
                 docAbsTol);
 
             int processedCount = 0;
+            var pendingGroups = new List<(IReadOnlyList<int> SourceIndices, Curve NewCurve)>(chainGroups.Count);
+            bool wasCancelled = false;
 
             try
             {
-                for (int g = 0; g < chainGroups.Count; g++)
+                var cliSw = Stopwatch.StartNew();
+                long lastUiPumpMs = 0;
+
+                using (var escape = new EscapeTracker())
                 {
-                    CurveChainGroup grp = chainGroups[g];
-                    bool forceAssemble = grp.WasJoinedFromMultiple || grp.AnyGapConnected;
-                    Curve singleOrig = grp.SourceIndices.Count == 1 ? inputCurves[grp.SourceIndices[0]] : null;
-
-                    if (SmoothCrvJointsOptions.Debug)
+                    bool ShouldAbortCli()
                     {
-                        RhinoApp.WriteLine(
-                            $"--- Processing Chain {g + 1} ({grp.Segments.Count} segment(s) from {grp.SourceIndices.Count} curve(s)) ---");
+                        long nowMs = cliSw.ElapsedMilliseconds;
+                        if (nowMs - lastUiPumpMs >= 45)
+                        {
+                            lastUiPumpMs = nowMs;
+                            RhinoApp.Wait();
+                        }
+                        return escape.IsCanceled;
                     }
 
-                    Curve newCurve = null;
-                    bool modified = false;
-
-                    if (!forceAssemble && singleOrig is PolyCurve origPc)
+                    for (int g = 0; g < chainGroups.Count; g++)
                     {
-                        Curve solvedPc = PolyCurveSmoothingSolver.Solve(
-                            origPc,
-                            continuityMode: SmoothCrvJointsOptions.ContinuityMode,
-                            minKinkAngle: SmoothCrvJointsOptions.MinKinkAngle,
-                            skipAngleTolDeg: SmoothCrvJointsOptions.SkipAngleTolDeg,
-                            skipCurvTolPct: SmoothCrvJointsOptions.SkipCurvTolPct,
-                            devTol: SmoothCrvJointsOptions.DevTol,
-                            skipIfAlreadyAtContinuity: SmoothCrvJointsOptions.SkipIfAlreadyAtContinuity,
-                            limitCrvDev: SmoothCrvJointsOptions.LimitCrvDev,
-                            lineMode: SmoothCrvJointsOptions.LineMode,
-                            arcMode: SmoothCrvJointsOptions.ArcMode,
-                            nurbsMode: SmoothCrvJointsOptions.NurbsMode,
-                            incrAsNeeded: SmoothCrvJointsOptions.IncrAsNeeded,
-                            preventExtraInflections: SmoothCrvJointsOptions.PreventExtraInflections,
-                            preserveInternalContinuity: SmoothCrvJointsOptions.PreserveInternalContinuity,
-                            maxInternalContinuity: SmoothCrvJointsOptions.MaxInternalContinuity,
-                            preserveOpenEnds: SmoothCrvJointsOptions.PreserveOpenEnds,
-                            posTol: SmoothCrvJointsOptions.PosTol,
-                            globalRefCurve: null,
-                            globalDevTol: double.MaxValue,
-                            debug: SmoothCrvJointsOptions.Debug);
-
-                        if (solvedPc != null && !ReferenceEquals(solvedPc, origPc))
+                        if (ShouldAbortCli())
                         {
-                            newCurve = solvedPc;
-                            modified = true;
+                            wasCancelled = true;
+                            break;
                         }
+
+                        CurveChainGroup grp = chainGroups[g];
+                        bool forceAssemble = grp.WasJoinedFromMultiple || grp.AnyGapConnected;
+                        Curve singleOrig = grp.SourceIndices.Count == 1 ? inputCurves[grp.SourceIndices[0]] : null;
+
+                        if (SmoothCrvJointsOptions.Debug)
+                        {
+                            RhinoApp.WriteLine(
+                                $"--- Processing Chain {g + 1} ({grp.Segments.Count} segment(s) from {grp.SourceIndices.Count} curve(s)) ---");
+                        }
+
+                        Curve newCurve = null;
+                        bool modified = false;
+
+                        try
+                        {
+                            using (CurveProgressScope.Push(null, ShouldAbortCli))
+                            {
+                                if (!forceAssemble && singleOrig is PolyCurve origPc)
+                                {
+                                    Curve solvedPc = PolyCurveSmoothingSolver.Solve(
+                                        origPc,
+                                        continuityMode: SmoothCrvJointsOptions.ContinuityMode,
+                                        minKinkAngle: SmoothCrvJointsOptions.MinKinkAngle,
+                                        skipAngleTolDeg: SmoothCrvJointsOptions.SkipAngleTolDeg,
+                                        skipCurvTolPct: SmoothCrvJointsOptions.SkipCurvTolPct,
+                                        devTol: SmoothCrvJointsOptions.DevTol,
+                                        skipIfAlreadyAtContinuity: SmoothCrvJointsOptions.SkipIfAlreadyAtContinuity,
+                                        limitCrvDev: SmoothCrvJointsOptions.LimitCrvDev,
+                                        lineMode: SmoothCrvJointsOptions.LineMode,
+                                        arcMode: SmoothCrvJointsOptions.ArcMode,
+                                        nurbsMode: SmoothCrvJointsOptions.NurbsMode,
+                                        incrAsNeeded: SmoothCrvJointsOptions.IncrAsNeeded,
+                                        preventExtraInflections: SmoothCrvJointsOptions.PreventExtraInflections,
+                                        preserveInternalContinuity: SmoothCrvJointsOptions.PreserveInternalContinuity,
+                                        maxInternalContinuity: SmoothCrvJointsOptions.MaxInternalContinuity,
+                                        preserveOpenEnds: SmoothCrvJointsOptions.PreserveOpenEnds,
+                                        posTol: SmoothCrvJointsOptions.PosTol,
+                                        globalRefCurve: null,
+                                        globalDevTol: double.MaxValue,
+                                        debug: SmoothCrvJointsOptions.Debug);
+
+                                    if (solvedPc != null && !ReferenceEquals(solvedPc, origPc))
+                                    {
+                                        newCurve = solvedPc;
+                                        modified = true;
+                                    }
+                                }
+                                else
+                                {
+                                    var chainRes = PolyCurveSmoothingSolver.SolveSegmentChain(
+                                        grp.Segments,
+                                        isClosedLoop: grp.IsClosedLoop,
+                                        forceAssembleResult: forceAssemble,
+                                        continuityMode: SmoothCrvJointsOptions.ContinuityMode,
+                                        minKinkAngle: SmoothCrvJointsOptions.MinKinkAngle,
+                                        skipAngleTolDeg: SmoothCrvJointsOptions.SkipAngleTolDeg,
+                                        skipCurvTolPct: SmoothCrvJointsOptions.SkipCurvTolPct,
+                                        devTol: SmoothCrvJointsOptions.DevTol,
+                                        skipIfAlreadyAtContinuity: SmoothCrvJointsOptions.SkipIfAlreadyAtContinuity,
+                                        limitCrvDev: SmoothCrvJointsOptions.LimitCrvDev,
+                                        lineMode: SmoothCrvJointsOptions.LineMode,
+                                        arcMode: SmoothCrvJointsOptions.ArcMode,
+                                        nurbsMode: SmoothCrvJointsOptions.NurbsMode,
+                                        incrAsNeeded: SmoothCrvJointsOptions.IncrAsNeeded,
+                                        preventExtraInflections: SmoothCrvJointsOptions.PreventExtraInflections,
+                                        preserveInternalContinuity: SmoothCrvJointsOptions.PreserveInternalContinuity,
+                                        maxInternalContinuity: SmoothCrvJointsOptions.MaxInternalContinuity,
+                                        preserveOpenEnds: SmoothCrvJointsOptions.PreserveOpenEnds,
+                                        posTol: SmoothCrvJointsOptions.PosTol,
+                                        debug: SmoothCrvJointsOptions.Debug);
+
+                                    if (chainRes.Modified && chainRes.Result != null)
+                                    {
+                                        newCurve = chainRes.Result;
+                                        modified = true;
+                                    }
+                                    else
+                                    {
+                                        chainRes.Result?.Dispose();
+                                    }
+                                }
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            newCurve?.Dispose();
+                            newCurve = null;
+                            modified = false;
+                            wasCancelled = true;
+                            break;
+                        }
+
+                        if (escape.IsCanceled)
+                        {
+                            newCurve?.Dispose();
+                            wasCancelled = true;
+                            break;
+                        }
+
+                        pendingGroups.Add((grp.SourceIndices, modified ? newCurve : null));
                     }
-                    else
-                    {
-                        var chainRes = PolyCurveSmoothingSolver.SolveSegmentChain(
-                            grp.Segments,
-                            isClosedLoop: grp.IsClosedLoop,
-                            forceAssembleResult: forceAssemble,
-                            continuityMode: SmoothCrvJointsOptions.ContinuityMode,
-                            minKinkAngle: SmoothCrvJointsOptions.MinKinkAngle,
-                            skipAngleTolDeg: SmoothCrvJointsOptions.SkipAngleTolDeg,
-                            skipCurvTolPct: SmoothCrvJointsOptions.SkipCurvTolPct,
-                            devTol: SmoothCrvJointsOptions.DevTol,
-                            skipIfAlreadyAtContinuity: SmoothCrvJointsOptions.SkipIfAlreadyAtContinuity,
-                            limitCrvDev: SmoothCrvJointsOptions.LimitCrvDev,
-                            lineMode: SmoothCrvJointsOptions.LineMode,
-                            arcMode: SmoothCrvJointsOptions.ArcMode,
-                            nurbsMode: SmoothCrvJointsOptions.NurbsMode,
-                            incrAsNeeded: SmoothCrvJointsOptions.IncrAsNeeded,
-                            preventExtraInflections: SmoothCrvJointsOptions.PreventExtraInflections,
-                            preserveInternalContinuity: SmoothCrvJointsOptions.PreserveInternalContinuity,
-                            maxInternalContinuity: SmoothCrvJointsOptions.MaxInternalContinuity,
-                            preserveOpenEnds: SmoothCrvJointsOptions.PreserveOpenEnds,
-                            posTol: SmoothCrvJointsOptions.PosTol,
-                            debug: SmoothCrvJointsOptions.Debug);
+                }
 
-                        if (chainRes.Modified && chainRes.Result != null)
-                        {
-                            newCurve = chainRes.Result;
-                            modified = true;
-                        }
-                        else
-                        {
-                            chainRes.Result?.Dispose();
-                        }
-                    }
+                if (wasCancelled)
+                {
+                    RhinoApp.WriteLine("ccSmoothPolycrvJoints cancelled by user.");
+                    doc.Views.Redraw();
+                    return Result.Cancel;
+                }
 
-                    if (modified && newCurve != null)
+                for (int k = 0; k < pendingGroups.Count; k++)
+                {
+                    if (pendingGroups[k].NewCurve != null)
                     {
-                        if (CommitGroupResults(doc, validRefs, inputCurves, grp.SourceIndices, newCurve))
+                        if (CommitGroupResults(doc, validRefs, inputCurves, pendingGroups[k].SourceIndices, pendingGroups[k].NewCurve))
                             processedCount++;
-                        newCurve.Dispose();
                     }
-                    else
+                    else if (SmoothCrvJointsOptions.Echo)
                     {
-                        if (SmoothCrvJointsOptions.Echo)
-                            RhinoApp.WriteLine("No segments were replaced for this curve.");
+                        RhinoApp.WriteLine("No segments were replaced for this curve.");
                     }
                 }
             }
             finally
             {
+                for (int k = 0; k < pendingGroups.Count; k++)
+                    pendingGroups[k].NewCurve?.Dispose();
                 for (int i = 0; i < chainGroups.Count; i++)
                     chainGroups[i]?.Dispose();
             }

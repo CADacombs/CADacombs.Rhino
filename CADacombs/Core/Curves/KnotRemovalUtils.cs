@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Text;
 using Rhino;
@@ -408,9 +408,9 @@ namespace CADacombs.Core.Curves
                 bool kept = false;
                 if (allRemoved.Knots.Count > 2 * allRemoved.Degree &&
                     allRemoved.Knots.RemoveKnots(allRemoved.Degree, allRemoved.Knots.Count - allRemoved.Degree) &&
-                    allRemoved.IsValid)
+                    allRemoved.IsValid &&
+                    ApplyEndConditions(allRemoved, ncIn, preserveEnd))
                 {
-                    ApplyEndConditions(allRemoved, ncIn, preserveEnd);
                     double dev = GetMaxDeviation(refForDev, allRemoved, sampleTol);
                     LogStrategy("RemoveAll", dev, allRemoved, debug, log);
                     if (dev <= devTol)
@@ -440,9 +440,8 @@ namespace CADacombs.Core.Curves
 
                     bool kept = false;
                     int removed = multiCurve.Knots.RemoveMultipleKnots(minM, maxM, RhinoMath.UnsetValue);
-                    if (removed > 0 && multiCurve.IsValid)
+                    if (removed > 0 && multiCurve.IsValid && ApplyEndConditions(multiCurve, ncIn, preserveEnd))
                     {
-                        ApplyEndConditions(multiCurve, ncIn, preserveEnd);
                         double dev = GetMaxDeviation(refForDev, multiCurve, sampleTol);
                         string sName = $"RemoveMulti[{minM},{maxM}]";
                         LogStrategy(sName, dev, multiCurve, debug, log);
@@ -512,9 +511,10 @@ namespace CADacombs.Core.Curves
                     if (trial == null) break;
 
                     int startIdx = forward ? iK : (iK - r + 1);
-                    if (trial.Knots.RemoveKnots(startIdx, startIdx + r) && trial.IsValid)
+                    if (trial.Knots.RemoveKnots(startIdx, startIdx + r) &&
+                        trial.IsValid &&
+                        ApplyEndConditions(trial, ncIn, preserveEnd))
                     {
-                        ApplyEndConditions(trial, ncIn, preserveEnd);
                         if (GetMaxDeviation(refForDev, trial, sampleTol) <= devTol)
                         {
                             ncOut.Dispose();
@@ -552,28 +552,203 @@ namespace CADacombs.Core.Curves
             ncOut.Dispose();
         }
 
-        private static void ApplyEndConditions(NurbsCurve ncMod, NurbsCurve ncRef, PreserveEndType type)
+        // INVARIANT: Never silently downgrade PreserveEndType.Curvature to Tangency when Points.Count < 6;
+        // verify actual end tangents/curvatures via VerifyEndConditionsPreserved so direct callers
+        // (such as ccRemoveCrvKnots) reject knot removals that degrade end continuity.
+        // INVARIANT: Do not rely directly on RhinoCommon SetEndCondition(Curvature) when restoring end
+        // curvature after knot removal -- OpenNURBS zeroes tangential acceleration (C''(t) * T = 0), which
+        // can shove P[2] / P[n-3] far along the tangent on curves with non-zero tangential acceleration.
+        // Instead, adjust only the perpendicular component of P[2] / P[n-3] (preserving its existing
+        // tangential coordinate), fall back to SetEndCondition only on degenerate legs, and always
+        // validate the result with VerifyEndConditionsPreserved.
+        private static bool ApplyEndConditions(NurbsCurve ncMod, NurbsCurve ncRef, PreserveEndType type)
         {
-            if (type == PreserveEndType.None || ncMod.IsPeriodic) return;
+            if (type == PreserveEndType.None || ncMod.IsPeriodic) return true;
 
-            if (type == PreserveEndType.Curvature && ncMod.Points.Count >= 6)
+            bool startOk = IsEndConditionSatisfied(ncMod, ncRef, atEnd: false, type);
+            bool endOk = IsEndConditionSatisfied(ncMod, ncRef, atEnd: true, type);
+            if (startOk && endOk)
+                return ncMod.IsValid;
+
+            if (type == PreserveEndType.Curvature)
             {
-                ncMod.SetEndCondition(
-                    false, NurbsCurve.NurbsCurveEndConditionType.Curvature,
-                    ncRef.PointAtStart, ncRef.TangentAtStart, ncRef.CurvatureAt(ncRef.Domain.T0));
-                ncMod.SetEndCondition(
-                    true, NurbsCurve.NurbsCurveEndConditionType.Curvature,
-                    ncRef.PointAtEnd, ncRef.TangentAtEnd, ncRef.CurvatureAt(ncRef.Domain.T1));
+                if (ncMod.Points.Count >= 6)
+                {
+                    if (!startOk && !TryApplyMinimumShiftEndCondition(ncMod, ncRef, atEnd: false, matchCurvature: true))
+                    {
+                        ncMod.SetEndCondition(
+                            false, NurbsCurve.NurbsCurveEndConditionType.Curvature,
+                            ncRef.PointAtStart, ncRef.TangentAtStart, ncRef.CurvatureAt(ncRef.Domain.T0));
+                    }
+                    if (!endOk && !TryApplyMinimumShiftEndCondition(ncMod, ncRef, atEnd: true, matchCurvature: true))
+                    {
+                        ncMod.SetEndCondition(
+                            true, NurbsCurve.NurbsCurveEndConditionType.Curvature,
+                            ncRef.PointAtEnd, ncRef.TangentAtEnd, ncRef.CurvatureAt(ncRef.Domain.T1));
+                    }
+                }
+
+                return ncMod.IsValid && VerifyEndConditionsPreserved(ncMod, ncRef, type);
             }
-            else if (ncMod.Points.Count >= 4)
+
+            if (ncMod.Points.Count >= 4)
             {
-                ncMod.SetEndCondition(
-                    false, NurbsCurve.NurbsCurveEndConditionType.Tangency,
-                    ncRef.PointAtStart, ncRef.TangentAtStart, Vector3d.Zero);
-                ncMod.SetEndCondition(
-                    true, NurbsCurve.NurbsCurveEndConditionType.Tangency,
-                    ncRef.PointAtEnd, ncRef.TangentAtEnd, Vector3d.Zero);
+                if (!startOk && !TryApplyMinimumShiftEndCondition(ncMod, ncRef, atEnd: false, matchCurvature: false))
+                {
+                    ncMod.SetEndCondition(
+                        false, NurbsCurve.NurbsCurveEndConditionType.Tangency,
+                        ncRef.PointAtStart, ncRef.TangentAtStart, Vector3d.Zero);
+                }
+                if (!endOk && !TryApplyMinimumShiftEndCondition(ncMod, ncRef, atEnd: true, matchCurvature: false))
+                {
+                    ncMod.SetEndCondition(
+                        true, NurbsCurve.NurbsCurveEndConditionType.Tangency,
+                        ncRef.PointAtEnd, ncRef.TangentAtEnd, Vector3d.Zero);
+                }
             }
+
+            return ncMod.IsValid && VerifyEndConditionsPreserved(ncMod, ncRef, type);
+        }
+
+        /// <summary>
+        /// Projects boundary control points of a clamped non-rational or rational B-spline onto the exact
+        /// G1 (P[0..1] / P[n-2..n-1]) or G2 (P[0..2] / P[n-3..n-1]) target manifold while preserving the
+        /// existing tangential projection of P[1] and P[2] (zero tangential-acceleration blow-up).
+        /// </summary>
+        private static bool TryApplyMinimumShiftEndCondition(NurbsCurve ncMod, NurbsCurve ncRef, bool atEnd, bool matchCurvature)
+        {
+            if (ncMod == null || ncRef == null || ncMod.IsPeriodic)
+                return false;
+
+            int p = ncMod.Degree;
+            int n = ncMod.Points.Count;
+            if (p < 1 || (matchCurvature && (p < 2 || n < 6)) || (!matchCurvature && n < 4))
+                return false;
+
+            int i0, i1, i2;
+            double d1, d2;
+            Point3d pRef;
+            Vector3d inwardT;
+            Vector3d kRef = Vector3d.Zero;
+
+            if (!atEnd)
+            {
+                i0 = 0; i1 = 1; i2 = 2;
+                double t0 = ncMod.Knots[p - 1];
+                d1 = ncMod.Knots[p] - t0;
+                d2 = matchCurvature ? (ncMod.Knots[p + 1] - t0) : d1;
+                pRef = ncRef.PointAtStart;
+                inwardT = ncRef.TangentAtStart;
+                if (matchCurvature) kRef = ncRef.CurvatureAt(ncRef.Domain.T0);
+            }
+            else
+            {
+                i0 = n - 1; i1 = n - 2; i2 = n - 3;
+                double t1 = ncMod.Knots[n - 1];
+                d1 = t1 - ncMod.Knots[n - 2];
+                d2 = matchCurvature ? (t1 - ncMod.Knots[n - 3]) : d1;
+                pRef = ncRef.PointAtEnd;
+                inwardT = -ncRef.TangentAtEnd;
+                if (matchCurvature) kRef = ncRef.CurvatureAt(ncRef.Domain.T1);
+            }
+
+            if (!inwardT.Unitize() || d1 <= RhinoMath.ZeroTolerance || (matchCurvature && d2 <= RhinoMath.ZeroTolerance))
+                return false;
+
+            double w0 = ncMod.Points.GetWeight(i0);
+            double w1 = ncMod.Points.GetWeight(i1);
+            if (w0 <= RhinoMath.ZeroTolerance || w1 <= RhinoMath.ZeroTolerance)
+                return false;
+
+            Point3d curP1 = ncMod.Points[i1].Location;
+            double l1 = (curP1 - pRef) * inwardT;
+            if (l1 <= RhinoMath.ZeroTolerance)
+                return false;
+
+            Point3d newP1 = pRef + (l1 * inwardT);
+
+            if (ncMod.IsRational)
+            {
+                ncMod.Points.SetPoint(i0, pRef, w0);
+                ncMod.Points.SetPoint(i1, newP1, w1);
+            }
+            else
+            {
+                ncMod.Points.SetPoint(i0, pRef);
+                ncMod.Points.SetPoint(i1, newP1);
+            }
+
+            if (matchCurvature)
+            {
+                double w2 = ncMod.Points.GetWeight(i2);
+                if (w2 <= RhinoMath.ZeroTolerance)
+                    return false;
+
+                Vector3d kPerp = kRef - (kRef * inwardT) * inwardT;
+                Point3d curP2 = ncMod.Points[i2].Location;
+                double tau2 = (curP2 - pRef) * inwardT;
+                double coeff = ((double)p / (p - 1.0)) * (d2 / d1) * ((w1 * w1) / (w0 * w2)) * (l1 * l1);
+                Point3d newP2 = pRef + (tau2 * inwardT) + (coeff * kPerp);
+                if (!newP2.IsValid)
+                    return false;
+
+                if (ncMod.IsRational)
+                    ncMod.Points.SetPoint(i2, newP2, w2);
+                else
+                    ncMod.Points.SetPoint(i2, newP2);
+            }
+
+            return ncMod.IsValid;
+        }
+
+        private static bool VerifyEndConditionsPreserved(NurbsCurve ncMod, NurbsCurve ncRef, PreserveEndType type)
+        {
+            return IsEndConditionSatisfied(ncMod, ncRef, atEnd: false, type) &&
+                   IsEndConditionSatisfied(ncMod, ncRef, atEnd: true, type);
+        }
+
+        private static bool IsEndConditionSatisfied(NurbsCurve ncMod, NurbsCurve ncRef, bool atEnd, PreserveEndType type)
+        {
+            var doc = RhinoDoc.ActiveDoc;
+            double docAbsTol = doc != null && doc.ModelAbsoluteTolerance > 0.0
+                ? doc.ModelAbsoluteTolerance
+                : 1e-3;
+            double docAngRad = doc != null && doc.ModelAngleToleranceRadians > 0.0
+                ? doc.ModelAngleToleranceRadians
+                : RhinoMath.ToRadians(1.0);
+            double docRelTol = doc != null && doc.ModelRelativeTolerance > 0.0
+                ? doc.ModelRelativeTolerance
+                : 0.01;
+            double posTol = Math.Max(0.01 * docAbsTol, 1e-6);
+            double angTol = Math.Max(0.1 * docAngRad, 1e-6);
+            double curvTol = Math.Max(0.1 * docRelTol, 1e-6);
+
+            Point3d pRef = atEnd ? ncRef.PointAtEnd : ncRef.PointAtStart;
+            Point3d pMod = atEnd ? ncMod.PointAtEnd : ncMod.PointAtStart;
+            if (pRef.DistanceTo(pMod) > posTol)
+                return false;
+
+            Vector3d tRef = atEnd ? ncRef.TangentAtEnd : ncRef.TangentAtStart;
+            Vector3d tMod = atEnd ? ncMod.TangentAtEnd : ncMod.TangentAtStart;
+            if (Vector3d.VectorAngle(tRef, tMod) > angTol)
+                return false;
+
+            if (type == PreserveEndType.Curvature)
+            {
+                double tRefParam = atEnd ? ncRef.Domain.T1 : ncRef.Domain.T0;
+                double tModParam = atEnd ? ncMod.Domain.T1 : ncMod.Domain.T0;
+                if (!CurvaturesMatch(ncRef.CurvatureAt(tRefParam), ncMod.CurvatureAt(tModParam), curvTol))
+                    return false;
+            }
+
+            return true;
+        }
+
+        private static bool CurvaturesMatch(Vector3d kRef, Vector3d kMod, double relTol)
+        {
+            double maxLen = Math.Max(kRef.Length, kMod.Length);
+            if (maxLen <= 1e-7) return true;
+            return (kRef - kMod).Length / maxLen <= relTol;
         }
 
         private static double GetMaxDeviation(Curve crvA, Curve crvB, double sampleTol)

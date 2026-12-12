@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using Rhino;
 using Rhino.Commands;
 using Rhino.DocObjects;
@@ -75,14 +75,23 @@ namespace CADacombs.Commands.Modeling.Curves
                     return Result.Failure;
                 }
 
-                if (dialog.ResultCurveA != null) ProcessResult(doc, objRefs[0], cA_int, dialog.ResultCurveA, bT1_A);
-                if (dialog.ResultCurveB != null) ProcessResult(doc, objRefs[1], cB_int, dialog.ResultCurveB, bT1_B);
+                try
+                {
+                    if (dialog.ResultCurveA != null) ProcessResult(doc, objRefs[0], cA_int, dialog.ResultCurveA, bT1_A);
+                    if (dialog.ResultCurveB != null) ProcessResult(doc, objRefs[1], cB_int, dialog.ResultCurveB, bT1_B);
+                }
+                finally
+                {
+                    dialog.ResultCurveA?.Dispose();
+                    dialog.ResultCurveB?.Dispose();
+                }
 
                 doc.Views.Redraw();
                 return Result.Success;
             }
 
-            var goCli = new GetObject();
+            using (var goCli = new GetObject())
+            {
             goCli.SetCommandPrompt("Select 2 open curves near their ends to match");
             goCli.GeometryFilter = ObjectType.Curve;
             goCli.GeometryAttributeFilter = GeometryAttributeFilter.OpenCurve;
@@ -185,6 +194,7 @@ namespace CADacombs.Commands.Modeling.Curves
             }
 
             objRefs = goCli.Objects();
+            }
             if (objRefs == null || objRefs.Length != 2) return Result.Cancel;
 
             Curve cA = objRefs[0].Curve();
@@ -208,12 +218,16 @@ namespace CADacombs.Commands.Modeling.Curves
                 }
             }
 
-            if (!MatchCrvOptions.Debug) doc.Views.RedrawEnabled = false;
+            bool prevRedraw = doc.Views.RedrawEnabled;
             double currentDevTol = MatchCrvOptions.LimitCrvDev ? MatchCrvOptions.DevTol : double.MaxValue;
 
             Curve resultA = null;
             Curve resultB = null;
             string lastErrorMsg = null;
+
+            try
+            {
+            if (!MatchCrvOptions.Debug) doc.Views.RedrawEnabled = false;
 
             if (MatchCrvOptions.ModifyMode == 0) // First Curve
             {
@@ -318,8 +332,15 @@ namespace CADacombs.Commands.Modeling.Curves
             if (resultA != null) ProcessResult(doc, objRefs[0], cA, resultA, bT1WorkEndA);
             if (resultB != null) ProcessResult(doc, objRefs[1], cB, resultB, bT1WorkEndB);
 
-            doc.Views.RedrawEnabled = true;
             return Result.Success;
+            }
+            finally
+            {
+                resultA?.Dispose();
+                resultB?.Dispose();
+                doc.Views.RedrawEnabled = prevRedraw;
+                doc.Views.Redraw();
+            }
         }
 
         private void ProcessResult(RhinoDoc doc, ObjRef objRef, Curve originalCrv, Curve newCrv, bool bT1WorkEnd)

@@ -146,76 +146,125 @@ namespace CADacombs.Commands.Modeling.Curves
             int outputCount = 0;
             double maxDeviation = 0.0;
             bool debugLog = SimplifyCrvDialog.PrintDebugLog;
+            var pendingCommits = new List<(ObjRef Ref, Curve Curve)>(validRefs.Count);
+            bool wasCancelled = false;
 
-            using (var escape = new EscapeTracker())
+            try
             {
-                for (int i = 0; i < validRefs.Count; i++)
+                var cliSw = Stopwatch.StartNew();
+                long lastUiPumpMs = 0;
+
+                using (var escape = new EscapeTracker())
                 {
-                    if (escape.IsCanceled)
+                    bool ShouldAbortCli()
                     {
-                        RhinoApp.WriteLine("Calculation cancelled by user.");
-                        doc.Views.Redraw();
-                        return Result.Cancel;
+                        long nowMs = cliSw.ElapsedMilliseconds;
+                        if (nowMs - lastUiPumpMs >= 45)
+                        {
+                            lastUiPumpMs = nowMs;
+                            RhinoApp.Wait();
+                        }
+                        return escape.IsCanceled;
                     }
 
-                    Curve inputCurve = inputCurves[i];
-                    var crvSw = debugLog ? Stopwatch.StartNew() : null;
-
-                    var result = SimplifyCrvLogic.ExecutePipeline(
-                        inputCurve,
-                        SimplifyCrvOptions.DistanceTolerance,
-                        SimplifyCrvOptions.MinKinkAngle,
-                        SimplifyCrvOptions.LineDistanceTolerance,
-                        SimplifyCrvOptions.ArcBulgeTolerance,
-                        SimplifyCrvOptions.MinSegmentLength,
-                        SimplifyCrvOptions.ConvertLines,
-                        SimplifyCrvOptions.ConvertArcs,
-                        SimplifyCrvOptions.SmoothJoints,
-                        SimplifyCrvOptions.SmoothJointsMode,
-                        SimplifyCrvOptions.ConvertBeziers,
-                        SimplifyCrvOptions.TargetDegrees,
-                        SimplifyCrvOptions.MakeUniform,
-                        SimplifyCrvOptions.KnotSplitMode,
-                        SimplifyCrvOptions.MergePolylines,
-                        SimplifyCrvOptions.SmoothLineMode,
-                        SimplifyCrvOptions.SmoothArcMode,
-                        SimplifyCrvOptions.SmoothNurbsMode,
-                        SimplifyCrvOptions.SmoothIncrAsNeeded,
-                        SimplifyCrvOptions.SmoothPreventExtraInflections,
-                        SimplifyCrvOptions.SmoothPreserveInternalContinuity,
-                        SimplifyCrvOptions.SmoothMaxInternalContinuity,
-                        SimplifyCrvOptions.SmoothPreserveOpenEnds,
-                        SimplifyCrvOptions.UniformTargetDegrees,
-                        SimplifyCrvOptions.PriorityMode,
-                        SimplifyCrvOptions.BezierMatchInputDegree,
-                        SimplifyCrvOptions.UniformIncreaseSpans,
-                        SimplifyCrvOptions.ConvertToNonrational,
-                        SimplifyCrvOptions.PreserveArcShapedCurves,
-                        SimplifyCrvOptions.PreserveOtherRationalConics,
-                        SimplifyCrvOptions.AbsorbMicroSegments,
-                        SimplifyCrvOptions.PriorityBudgetPct
-                    );
-
-                    if (debugLog && crvSw != null)
+                    for (int i = 0; i < validRefs.Count; i++)
                     {
-                        crvSw.Stop();
-                        string inType = inputCurve?.GetType().Name ?? "Null";
-                        string outType = result.ResultCurve?.GetType().Name ?? "Null";
-                        RhinoApp.WriteLine(
-                            $"[SimplifyCrv] Curve {i + 1}: {inType} ({result.OriginalSegments} segs) -> {outType} ({result.NewSegments} segs) | MaxDev={result.MaxDev:E3} | {crvSw.ElapsedMilliseconds} ms");
-                    }
+                        if (ShouldAbortCli())
+                        {
+                            wasCancelled = true;
+                            break;
+                        }
 
-                    Curve resCrv = result.ResultCurve;
-                    if (resCrv != null && HasCurveChanged(inputCurve, resCrv, result.MaxDev))
-                    {
-                        maxDeviation = Math.Max(maxDeviation, result.MaxDev);
-                        if (CommitCurveResult(doc, validRefs[i], resCrv, SimplifyCrvOptions.DeleteInput, SimplifyCrvOptions.DuplicateAttributes))
-                            outputCount++;
-                    }
+                        Curve inputCurve = inputCurves[i];
+                        var crvSw = debugLog ? Stopwatch.StartNew() : null;
 
-                    if (resCrv != null && !ReferenceEquals(resCrv, inputCurve))
-                        resCrv.Dispose();
+                        (Curve ResultCurve, int OriginalSegments, int NewSegments, double MaxDev) result;
+                        using (CurveProgressScope.Push(null, ShouldAbortCli))
+                        {
+                            result = SimplifyCrvLogic.ExecutePipeline(
+                                inputCurve,
+                                SimplifyCrvOptions.DistanceTolerance,
+                                SimplifyCrvOptions.MinKinkAngle,
+                                SimplifyCrvOptions.LineDistanceTolerance,
+                                SimplifyCrvOptions.ArcBulgeTolerance,
+                                SimplifyCrvOptions.MinSegmentLength,
+                                SimplifyCrvOptions.ConvertLines,
+                                SimplifyCrvOptions.ConvertArcs,
+                                SimplifyCrvOptions.SmoothJoints,
+                                SimplifyCrvOptions.SmoothJointsMode,
+                                SimplifyCrvOptions.ConvertBeziers,
+                                SimplifyCrvOptions.TargetDegrees,
+                                SimplifyCrvOptions.MakeUniform,
+                                SimplifyCrvOptions.KnotSplitMode,
+                                SimplifyCrvOptions.MergePolylines,
+                                SimplifyCrvOptions.SmoothLineMode,
+                                SimplifyCrvOptions.SmoothArcMode,
+                                SimplifyCrvOptions.SmoothNurbsMode,
+                                SimplifyCrvOptions.SmoothIncrAsNeeded,
+                                SimplifyCrvOptions.SmoothPreventExtraInflections,
+                                SimplifyCrvOptions.SmoothPreserveInternalContinuity,
+                                SimplifyCrvOptions.SmoothMaxInternalContinuity,
+                                SimplifyCrvOptions.SmoothPreserveOpenEnds,
+                                SimplifyCrvOptions.UniformTargetDegrees,
+                                SimplifyCrvOptions.PriorityMode,
+                                SimplifyCrvOptions.BezierMatchInputDegree,
+                                SimplifyCrvOptions.UniformIncreaseSpans,
+                                SimplifyCrvOptions.ConvertToNonrational,
+                                SimplifyCrvOptions.PreserveArcShapedCurves,
+                                SimplifyCrvOptions.PreserveOtherRationalConics,
+                                SimplifyCrvOptions.AbsorbMicroSegments,
+                                SimplifyCrvOptions.PriorityBudgetPct
+                            );
+                        }
+
+                        if (escape.IsCanceled)
+                        {
+                            if (result.ResultCurve != null && !ReferenceEquals(result.ResultCurve, inputCurve))
+                                result.ResultCurve.Dispose();
+                            wasCancelled = true;
+                            break;
+                        }
+
+                        if (debugLog && crvSw != null)
+                        {
+                            crvSw.Stop();
+                            string inType = inputCurve?.GetType().Name ?? "Null";
+                            string outType = result.ResultCurve?.GetType().Name ?? "Null";
+                            RhinoApp.WriteLine(
+                                $"[SimplifyCrv] Curve {i + 1}: {inType} ({result.OriginalSegments} segs) -> {outType} ({result.NewSegments} segs) | MaxDev={result.MaxDev:E3} | {crvSw.ElapsedMilliseconds} ms");
+                        }
+
+                        Curve resCrv = result.ResultCurve;
+                        if (resCrv != null && HasCurveChanged(inputCurve, resCrv, result.MaxDev))
+                        {
+                            maxDeviation = Math.Max(maxDeviation, result.MaxDev);
+                            Curve commitCopy = ReferenceEquals(resCrv, inputCurve) ? resCrv.DuplicateCurve() : resCrv;
+                            pendingCommits.Add((validRefs[i], commitCopy));
+                        }
+                        else if (resCrv != null && !ReferenceEquals(resCrv, inputCurve))
+                        {
+                            resCrv.Dispose();
+                        }
+                    }
                 }
+
+                if (wasCancelled)
+                {
+                    RhinoApp.WriteLine("ccSimplifyCrv cancelled by user.");
+                    doc.Views.Redraw();
+                    return Result.Cancel;
+                }
+
+                for (int k = 0; k < pendingCommits.Count; k++)
+                {
+                    if (CommitCurveResult(doc, pendingCommits[k].Ref, pendingCommits[k].Curve, SimplifyCrvOptions.DeleteInput, SimplifyCrvOptions.DuplicateAttributes))
+                        outputCount++;
+                }
+            }
+            finally
+            {
+                for (int k = 0; k < pendingCommits.Count; k++)
+                    pendingCommits[k].Curve?.Dispose();
             }
 
             if (outputCount > 0)

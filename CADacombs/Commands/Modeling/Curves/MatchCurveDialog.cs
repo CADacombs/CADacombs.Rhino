@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using Eto.Drawing;
 using Eto.Forms;
 using Rhino;
@@ -59,6 +59,7 @@ namespace CADacombs.Commands.Modeling.Curves
 
         private bool _isUpdatingTextProgrammatically = false;
         private bool _previewPending = false;
+        private bool _isClosingOrClosed = false;
         private UITimer _typingTimer;
 
         public Curve ResultCurveA { get; private set; }
@@ -288,14 +289,21 @@ namespace CADacombs.Commands.Modeling.Curves
             _typingTimer.Start();
         }
 
+        // INVARIANT: Guard both timer entry and queued AsyncInvoke callback with _isClosingOrClosed
+        // so a late timer tick cannot allocate undisposed preview curves or mutate options after OnClosed.
         private void OnTypingTimerElapsed(object sender, EventArgs e)
         {
+            if (_isClosingOrClosed) return;
             _typingTimer.Stop();
             Application.Instance.AsyncInvoke(() =>
             {
+                if (_isClosingOrClosed) return;
+                RhinoDoc activeDoc = RhinoDoc.ActiveDoc;
+                if (activeDoc == null) return;
+
                 bool allValid = true;
                 _isUpdatingTextProgrammatically = true;
-                int prec = RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision;
+                int prec = activeDoc.ModelDistanceDisplayPrecision;
 
                 bool ProcessBox(TextBox tb, ref string initText, ref double backingVal, double defaultVal)
                 {
@@ -380,6 +388,8 @@ namespace CADacombs.Commands.Modeling.Curves
 
         private void UpdatePreview(bool printReport = false)
         {
+            if (_isClosingOrClosed) return;
+
             if (!ValidateTolerances())
             {
                 _btnOk.Enabled = false;
@@ -402,7 +412,7 @@ namespace CADacombs.Commands.Modeling.Curves
                     ResultCurveB?.Dispose(); ResultCurveB = null;
                     LastErrorMessage = $"Curves already meet at G{cont} continuity.";
 
-                    RhinoDoc.ActiveDoc.Views.Redraw();
+                    RhinoDoc.ActiveDoc?.Views.Redraw();
 
                     _btnOk.Enabled = false;
                     _previewPending = false;
@@ -525,7 +535,7 @@ namespace CADacombs.Commands.Modeling.Curves
                 }
                 else
                 {
-                    int prec = RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision;
+                    int prec = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision : 4;
                     if (ResultCurveA != null)
                         PrintModifiedCurveReport(_crvA, ResultCurveA, _bT1WorkEndA, prec);
                     if (ResultCurveB != null)
@@ -594,6 +604,9 @@ namespace CADacombs.Commands.Modeling.Curves
                 _typingTimer.Dispose();
             }
 
+            // INVARIANT: Mark closing synchronously before releasing conduit/curves so queued AsyncInvoke callbacks abort.
+            _isClosingOrClosed = true;
+
             _conduit.Enabled = false;
             _conduit.ResultA = null;
             _conduit.ResultB = null;
@@ -606,7 +619,7 @@ namespace CADacombs.Commands.Modeling.Curves
                 ResultCurveB = null;
             }
 
-            RhinoDoc.ActiveDoc.Views.Redraw();
+            RhinoDoc.ActiveDoc?.Views.Redraw();
 
             // Call base.OnClosed first so CADacombsDialogBase updates MatchCrvOptions.WindowLocation
             // before SaveUIToOptions writes both options and window coordinates to PersistentSettings.

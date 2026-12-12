@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using Rhino;
 using Rhino.Commands;
 using Rhino.DocObjects;
@@ -22,6 +22,7 @@ namespace CADacombs.Commands.Modeling.Curves
         private double _joinTol = -1.0;
         private UnitSystem _lastUnitSystem = UnitSystem.Unset;
         private double _lastMetersPerUnit = 0.0;
+        private bool _closestPointFallback = true;
 
         private bool _deleteInput = true;
         private bool _duplicateAttributes = true;
@@ -118,6 +119,7 @@ namespace CADacombs.Commands.Modeling.Curves
                     go.ClearCommandOptions();
                     go.AcceptNumber(_join, true);
 
+                    var optClosestPt = new OptionToggle(_closestPointFallback, "No", "Yes");
                     var optJoin = new OptionToggle(_join, "No", "Yes");
                     var optJoinTol = new OptionDouble(GetEffectiveJoinTol(doc));
                     var optDelete = new OptionToggle(_deleteInput, "No", "Yes");
@@ -125,6 +127,7 @@ namespace CADacombs.Commands.Modeling.Curves
                     var optEcho = new OptionToggle(_echo, "No", "Yes");
                     var optDebug = new OptionToggle(_debug, "No", "Yes");
 
+                    int idxClosestPt = go.AddOptionToggle("ClosestPointFallback", ref optClosestPt);
                     int idxJoin = go.AddOptionToggle("Join", ref optJoin);
                     int idxJoinTol = _join ? go.AddOptionDouble("JoinTol", ref optJoinTol) : -1;
                     int idxDelete = go.AddOptionToggle("DeleteInput", ref optDelete);
@@ -150,6 +153,7 @@ namespace CADacombs.Commands.Modeling.Curves
                             doc, go.Option().Index,
                             idxJoin, optJoin,
                             idxJoinTol, optJoinTol,
+                            idxClosestPt, optClosestPt,
                             idxDelete, optDelete,
                             idxDupAttr, optDupAttr,
                             idxEcho, optEcho,
@@ -201,6 +205,7 @@ namespace CADacombs.Commands.Modeling.Curves
                     go.ClearCommandOptions();
                     go.AcceptNumber(_join, true);
 
+                    var optClosestPt = new OptionToggle(_closestPointFallback, "No", "Yes");
                     var optJoin = new OptionToggle(_join, "No", "Yes");
                     var optJoinTol = new OptionDouble(GetEffectiveJoinTol(doc));
                     var optDelete = new OptionToggle(_deleteInput, "No", "Yes");
@@ -208,6 +213,7 @@ namespace CADacombs.Commands.Modeling.Curves
                     var optEcho = new OptionToggle(_echo, "No", "Yes");
                     var optDebug = new OptionToggle(_debug, "No", "Yes");
 
+                    int idxClosestPt = go.AddOptionToggle("ClosestPointFallback", ref optClosestPt);
                     int idxJoin = go.AddOptionToggle("Join", ref optJoin);
                     int idxJoinTol = _join ? go.AddOptionDouble("JoinTol", ref optJoinTol) : -1;
                     int idxDelete = go.AddOptionToggle("DeleteInput", ref optDelete);
@@ -249,6 +255,7 @@ namespace CADacombs.Commands.Modeling.Curves
                             doc, go.Option().Index,
                             idxJoin, optJoin,
                             idxJoinTol, optJoinTol,
+                            idxClosestPt, optClosestPt,
                             idxDelete, optDelete,
                             idxDupAttr, optDupAttr,
                             idxEcho, optEcho,
@@ -266,6 +273,7 @@ namespace CADacombs.Commands.Modeling.Curves
             int optIndex,
             int idxJoin, OptionToggle optJoin,
             int idxJoinTol, OptionDouble optJoinTol,
+            int idxClosestPt, OptionToggle optClosestPt,
             int idxDelete, OptionToggle optDelete,
             int idxDupAttr, OptionToggle optDupAttr,
             int idxEcho, OptionToggle optEcho,
@@ -278,6 +286,10 @@ namespace CADacombs.Commands.Modeling.Curves
             else if (idxJoinTol != -1 && optIndex == idxJoinTol)
             {
                 ApplyJoinTolValue(doc, optJoinTol.CurrentValue);
+            }
+            else if (optIndex == idxClosestPt)
+            {
+                _closestPointFallback = optClosestPt.CurrentValue;
             }
             else if (optIndex == idxDelete)
             {
@@ -323,7 +335,7 @@ namespace CADacombs.Commands.Modeling.Curves
             double displayJoinTol,
             double effJoinCheckTol)
         {
-            bool connected = CurveConnectLogic.TryConnectOwnEnds(
+            bool connected = CurveConnectLogic.TryConnectOwnEndsWithFallback(
                 crvPoly,
                 tolerance: connectTol,
                 maxExcursionLimit: double.MaxValue,
@@ -331,6 +343,7 @@ namespace CADacombs.Commands.Modeling.Curves
                 pickPt2: pick2.IsValid ? (Point3d?)pick2 : null,
                 closeIfWithinJoinTol: _join,
                 joinTol: effJoinCheckTol,
+                allowClosestPointFallback: _closestPointFallback,
                 out Curve outCurve,
                 out double initDist,
                 out double residualGap,
@@ -440,12 +453,13 @@ namespace CADacombs.Commands.Modeling.Curves
                 return Result.Nothing;
             }
 
-            bool connected = CurveConnectLogic.TryConnectCurveEnds(
+            bool connected = CurveConnectLogic.TryConnectCurveEndsWithFallback(
                 crvA, modT1A, crvB, modT1B,
                 tolerance: connectTol,
                 maxExcursionLimit: double.MaxValue,
                 pickPtA: pickA.IsValid ? (Point3d?)pickA : null,
                 pickPtB: pickB.IsValid ? (Point3d?)pickB : null,
+                allowClosestPointFallback: _closestPointFallback,
                 out Curve outA,
                 out Curve outB,
                 out double residualGap,
@@ -689,6 +703,7 @@ namespace CADacombs.Commands.Modeling.Curves
 
             _join = this.Settings.GetBool("ConnectCrv_Join", _join);
             _joinTol = this.Settings.GetDouble("ConnectCrv_JoinTol", _joinTol);
+            _closestPointFallback = this.Settings.GetBool("ConnectCrv_ClosestPointFallback", _closestPointFallback);
             _deleteInput = this.Settings.GetBool("ConnectCrv_DeleteInput", _deleteInput);
             _duplicateAttributes = this.Settings.GetBool("ConnectCrv_DuplicateAttributes", _duplicateAttributes);
             _echo = this.Settings.GetBool("ConnectCrv_Echo", _echo);
@@ -701,6 +716,7 @@ namespace CADacombs.Commands.Modeling.Curves
             this.Settings.SetDouble("ConnectCrv_LastMetersPerUnit", _lastMetersPerUnit);
             this.Settings.SetBool("ConnectCrv_Join", _join);
             this.Settings.SetDouble("ConnectCrv_JoinTol", _joinTol);
+            this.Settings.SetBool("ConnectCrv_ClosestPointFallback", _closestPointFallback);
             this.Settings.SetBool("ConnectCrv_DeleteInput", _deleteInput);
             this.Settings.SetBool("ConnectCrv_DuplicateAttributes", _duplicateAttributes);
             this.Settings.SetBool("ConnectCrv_Echo", _echo);

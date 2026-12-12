@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using Rhino;
 using Rhino.Geometry;
@@ -296,6 +296,8 @@ namespace CADacombs.Core.Curves
 
                     for (int j = 0; j < jointCount; j++)
                     {
+                        CurveProgressScope.ThrowIfAborted();
+                        CurveProgressScope.Report(0.05 * (j / (double)Math.Max(1, jointCount)));
                         int idxA = j;
                         int idxB = isClosed ? (j + 1) % n : j + 1;
 
@@ -382,6 +384,8 @@ namespace CADacombs.Core.Curves
                 {
                     for (int s = 0; s < n; s++)
                     {
+                        CurveProgressScope.ThrowIfAborted();
+                        CurveProgressScope.Report(0.05 + 0.20 * (s / (double)Math.Max(1, n)));
                         int jLeft = GetLeftJoint(s, n, isClosed);
                         int jRight = GetRightJoint(s, n, isClosed);
                         if (jLeft < 0 || jRight < 0 || jLeft == jRight) continue;
@@ -423,6 +427,8 @@ namespace CADacombs.Core.Curves
                 // ----------------------------------------------------------------------
                 for (int j = 0; j < jointCount; j++)
                 {
+                    CurveProgressScope.ThrowIfAborted();
+                    CurveProgressScope.Report(0.25 + 0.65 * (j / (double)Math.Max(1, jointCount)));
                     int idxA = j;
                     int idxB = isClosed ? (j + 1) % n : j + 1;
                     int jointLabel = j + 1;
@@ -565,8 +571,11 @@ namespace CADacombs.Core.Curves
                 // ----------------------------------------------------------------------
                 if (tryG1 && (tryG2 || tryG3) && arcMode == 1 && deferredArcIndices.Count > 0)
                 {
+                    int defIdx = 0;
                     foreach (int s in deferredArcIndices)
                     {
+                        CurveProgressScope.ThrowIfAborted();
+                        CurveProgressScope.Report(0.90 + 0.08 * (defIdx++ / (double)Math.Max(1, deferredArcIndices.Count)));
                         int jLeft = GetLeftJoint(s, n, isClosed);
                         int jRight = GetRightJoint(s, n, isClosed);
                         int idxPrev = isClosed ? (s - 1 + n) % n : s - 1;
@@ -609,6 +618,7 @@ namespace CADacombs.Core.Curves
                     assembled = PlanarityLockUtils.EnforceStrictPlanarity(assembled, strictPlane);
                 }
 
+                CurveProgressScope.Report(1.0);
                 wasModified = true;
                 return assembled;
             }
@@ -1195,52 +1205,66 @@ namespace CADacombs.Core.Curves
                 }
             }
 
-            if (canModA)
+            try
             {
-                var rFirst = CurveMatchMath.MatchOneCurve(
-                    segA, segB, true, false, targetContinuity, presA,
-                    lineMode, arcMode, nurbsMode, incrAsNeeded, currentDevTol,
-                    preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
-                    effPosTol, effAngleTolDeg, effCurvTolPct, debug);
-                ConsiderCandidate(rFirst.Result, null);
-            }
-
-            if (canModB)
-            {
-                var rSecond = CurveMatchMath.MatchOneCurve(
-                    segB, segA, false, true, targetContinuity, presB,
-                    lineMode, arcMode, nurbsMode, incrAsNeeded, currentDevTol,
-                    preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
-                    effPosTol, effAngleTolDeg, effCurvTolPct, debug);
-                ConsiderCandidate(null, rSecond.Result);
-            }
-
-            if (canModA && canModB)
-            {
-                int presStrict = Math.Max(presA, presB);
-                var rBothStrict = CurveMatchMath.MatchBothCurves(
-                    segA, segB, true, false, targetContinuity, presStrict,
-                    lineMode, arcMode, nurbsMode, incrAsNeeded, currentDevTol,
-                    preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
-                    effPosTol, effAngleTolDeg, effCurvTolPct, debug);
-                ConsiderCandidate(rBothStrict.ResultA, rBothStrict.ResultB);
-
-                // Asymmetric far-end unlock (e.g., Line at G0 corner + Arc at smooth joint)
-                int presLoose = Math.Min(presA, presB);
-                if (presLoose < presStrict)
+                if (canModA)
                 {
-                    var rBothLoose = CurveMatchMath.MatchBothCurves(
-                        segA, segB, true, false, targetContinuity, presLoose,
+                    CurveProgressScope.ThrowIfAborted();
+                    var rFirst = CurveMatchMath.MatchOneCurve(
+                        segA, segB, true, false, targetContinuity, presA,
                         lineMode, arcMode, nurbsMode, incrAsNeeded, currentDevTol,
                         preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
                         effPosTol, effAngleTolDeg, effCurvTolPct, debug);
-                    ConsiderCandidate(rBothLoose.ResultA, rBothLoose.ResultB);
+                    ConsiderCandidate(rFirst.Result, null);
                 }
-            }
 
-            bestA = localBestA;
-            bestB = localBestB;
-            return bestA != null || bestB != null;
+                if (canModB)
+                {
+                    CurveProgressScope.ThrowIfAborted();
+                    var rSecond = CurveMatchMath.MatchOneCurve(
+                        segB, segA, false, true, targetContinuity, presB,
+                        lineMode, arcMode, nurbsMode, incrAsNeeded, currentDevTol,
+                        preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
+                        effPosTol, effAngleTolDeg, effCurvTolPct, debug);
+                    ConsiderCandidate(null, rSecond.Result);
+                }
+
+                if (canModA && canModB)
+                {
+                    CurveProgressScope.ThrowIfAborted();
+                    int presStrict = Math.Max(presA, presB);
+                    var rBothStrict = CurveMatchMath.MatchBothCurves(
+                        segA, segB, true, false, targetContinuity, presStrict,
+                        lineMode, arcMode, nurbsMode, incrAsNeeded, currentDevTol,
+                        preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
+                        effPosTol, effAngleTolDeg, effCurvTolPct, debug);
+                    ConsiderCandidate(rBothStrict.ResultA, rBothStrict.ResultB);
+
+                    // Asymmetric far-end unlock (e.g., Line at G0 corner + Arc at smooth joint)
+                    int presLoose = Math.Min(presA, presB);
+                    if (presLoose < presStrict)
+                    {
+                        CurveProgressScope.ThrowIfAborted();
+                        var rBothLoose = CurveMatchMath.MatchBothCurves(
+                            segA, segB, true, false, targetContinuity, presLoose,
+                            lineMode, arcMode, nurbsMode, incrAsNeeded, currentDevTol,
+                            preventExtraInflections, preserveInternalContinuity, maxInternalContinuity,
+                            effPosTol, effAngleTolDeg, effCurvTolPct, debug);
+                        ConsiderCandidate(rBothLoose.ResultA, rBothLoose.ResultB);
+                    }
+                }
+
+                bestA = localBestA;
+                bestB = localBestB;
+                localBestA = null;
+                localBestB = null;
+                return bestA != null || bestB != null;
+            }
+            finally
+            {
+                localBestA?.Dispose();
+                localBestB?.Dispose();
+            }
         }
 
         private static void ApplyJointUpdate(List<WorkingSegment> workList, int idxA, int idxB, Curve newA, Curve newB)
@@ -1628,47 +1652,57 @@ namespace CADacombs.Core.Curves
                     return localBestAvg;
                 }
 
-                double seedBestR = r0;
-                double seedBestScore = double.MaxValue;
-                foreach (double rSeed in radiusSeeds)
+                try
                 {
-                    double sc = EvaluateRadius(rSeed, true);
-                    if (sc < seedBestScore)
+                    double seedBestR = r0;
+                    double seedBestScore = double.MaxValue;
+                    foreach (double rSeed in radiusSeeds)
                     {
-                        seedBestScore = sc;
-                        seedBestR = rSeed;
-                    }
-                }
-
-                // 1D bounded coordinate refinement around best radius for minimum geometric deviation
-                if (seedBestScore < double.MaxValue)
-                {
-                    double curR = seedBestR;
-                    double curScore = seedBestScore;
-                    double stepR = 0.08 * curR;
-
-                    for (int iter = 0; iter < 18; iter++)
-                    {
-                        bool improved = false;
-                        foreach (double sgn in new[] { 1.0, -1.0 })
+                        CurveProgressScope.ThrowIfAborted();
+                        double sc = EvaluateRadius(rSeed, true);
+                        if (sc < seedBestScore)
                         {
-                            double testR = curR + sgn * stepR;
-                            if (testR <= RhinoMath.ZeroTolerance) continue;
-                            double sc = EvaluateRadius(testR, true);
-                            if (sc < curScore - 1e-14)
+                            seedBestScore = sc;
+                            seedBestR = rSeed;
+                        }
+                    }
+
+                    // 1D bounded coordinate refinement around best radius for minimum geometric deviation
+                    if (seedBestScore < double.MaxValue)
+                    {
+                        double curR = seedBestR;
+                        double curScore = seedBestScore;
+                        double stepR = 0.08 * curR;
+
+                        for (int iter = 0; iter < 18; iter++)
+                        {
+                            CurveProgressScope.ThrowIfAborted();
+                            bool improved = false;
+                            foreach (double sgn in new[] { 1.0, -1.0 })
                             {
-                                curScore = sc;
-                                curR = testR;
-                                improved = true;
-                                break;
+                                double testR = curR + sgn * stepR;
+                                if (testR <= RhinoMath.ZeroTolerance) continue;
+                                double sc = EvaluateRadius(testR, true);
+                                if (sc < curScore - 1e-14)
+                                {
+                                    curScore = sc;
+                                    curR = testR;
+                                    improved = true;
+                                    break;
+                                }
+                            }
+                            if (!improved)
+                            {
+                                stepR *= 0.5;
+                                if (stepR < 1e-7 * r0) break;
                             }
                         }
-                        if (!improved)
-                        {
-                            stepR *= 0.5;
-                            if (stepR < 1e-7 * r0) break;
-                        }
                     }
+                }
+                catch (OperationCanceledException)
+                {
+                    winPrev?.Dispose(); winArc?.Dispose(); winNext?.Dispose();
+                    throw;
                 }
 
                 if (winPrev == null || winArc == null || winNext == null)

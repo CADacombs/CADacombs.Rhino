@@ -634,66 +634,72 @@ namespace CADacombs.Core.Curves
 
                         Curve crvToEval = batch[0];
                         PolyCurve tempPc = null;
-                        if (batch.Count > 1)
+                        try
                         {
-                            tempPc = new PolyCurve();
-                            foreach (var c in batch) AppendSegmentSafe(tempPc, c);
-                            crvToEval = (Curve)tempPc.ToNurbsCurve() ?? tempPc;
-                        }
-
-                        var nc = crvToEval.ToNurbsCurve();
-                        if (nc != null)
-                        {
-                            CurveProgressScope.ThrowIfAborted();
-                            IList<Curve> srcSegs = batch.Count > 1 ? batch : null;
-                            int batchEvalCount = 0;
-                            double batchEstEvals = Math.Max(4.0, nc.SpanCount * 3.0);
-                            SpanConversionUtils.CurveEvaluator trackedBatchEval = CurveProgressScope.IsActive
-                                ? (SpanConversionUtils.CurveEvaluator)(sp =>
-                                {
-                                    CurveProgressScope.ThrowIfAborted();
-                                    batchEvalCount++;
-                                    CurveProgressScope.Report(batchEvalCount / (batchEvalCount + batchEstEvals));
-                                    return evaluator(sp);
-                                })
-                                : evaluator;
-                            (Curve[] Segments, double MaxDev)? result;
-                            try
+                            if (batch.Count > 1)
                             {
-                                result = SpanConversionUtils.ConvertBetweenKnots(
-                                    nc, trackedBatchEval, tolByRatio, tolRatio, devTol, minLen, bulgeTol,
-                                    onlySplitAtFullyMultipleKnots, minKinkAngleDeg, srcSegs);
-                            }
-                            finally
-                            {
-                                nc.Dispose();
+                                tempPc = new PolyCurve();
+                                foreach (var c in batch) AppendSegmentSafe(tempPc, c);
+                                crvToEval = (Curve)tempPc.ToNurbsCurve() ?? tempPc;
                             }
 
-                            if (result.HasValue)
+                            var nc = crvToEval.ToNurbsCurve();
+                            if (nc != null)
                             {
-                                modified = true;
-                                localDev = Math.Max(localDev, result.Value.MaxDev);
-                                foreach (var resSeg in result.Value.Segments)
+                                CurveProgressScope.ThrowIfAborted();
+                                IList<Curve> srcSegs = batch.Count > 1 ? batch : null;
+                                int batchEvalCount = 0;
+                                double batchEstEvals = Math.Max(4.0, nc.SpanCount * 3.0);
+                                SpanConversionUtils.CurveEvaluator trackedBatchEval = CurveProgressScope.IsActive
+                                    ? (SpanConversionUtils.CurveEvaluator)(sp =>
+                                    {
+                                        CurveProgressScope.ThrowIfAborted();
+                                        batchEvalCount++;
+                                        CurveProgressScope.Report(batchEvalCount / (batchEvalCount + batchEstEvals));
+                                        return evaluator(sp);
+                                    })
+                                    : evaluator;
+                                (Curve[] Segments, double MaxDev)? result;
+                                try
                                 {
-                                    AppendSegmentSafe(newPc, resSeg);
-                                    resSeg?.Dispose();
+                                    result = SpanConversionUtils.ConvertBetweenKnots(
+                                        nc, trackedBatchEval, tolByRatio, tolRatio, devTol, minLen, bulgeTol,
+                                        onlySplitAtFullyMultipleKnots, minKinkAngleDeg, srcSegs);
                                 }
-                                if (!ReferenceEquals(crvToEval, batch[0]) && !ReferenceEquals(crvToEval, tempPc))
-                                    crvToEval.Dispose();
-                                tempPc?.Dispose();
-                                ClearBatchResources();
-                                return;
+                                finally
+                                {
+                                    nc.Dispose();
+                                }
+
+                                if (result.HasValue)
+                                {
+                                    modified = true;
+                                    localDev = Math.Max(localDev, result.Value.MaxDev);
+                                    foreach (var resSeg in result.Value.Segments)
+                                    {
+                                        AppendSegmentSafe(newPc, resSeg);
+                                        resSeg?.Dispose();
+                                    }
+                                    ClearBatchResources();
+                                    return;
+                                }
                             }
+
+                            foreach (var c in batch)
+                                AppendSegmentSafe(newPc, c);
+
+                            ClearBatchResources();
                         }
-
-                        if (!ReferenceEquals(crvToEval, batch[0]) && !ReferenceEquals(crvToEval, tempPc))
-                            crvToEval.Dispose();
-                        tempPc?.Dispose();
-
-                        foreach (var c in batch)
-                            AppendSegmentSafe(newPc, c);
-
-                        ClearBatchResources();
+                        finally
+                        {
+                            if (crvToEval != null &&
+                                (batch.Count == 0 || !ReferenceEquals(crvToEval, batch[0])) &&
+                                !ReferenceEquals(crvToEval, tempPc))
+                            {
+                                crvToEval.Dispose();
+                            }
+                            tempPc?.Dispose();
+                        }
                     }
 
                     int segTotal = Math.Max(1, pc.SegmentCount);
@@ -711,29 +717,39 @@ namespace CADacombs.Core.Curves
                                 if (seg == null) continue;
 
                                 Curve cachedConv = null;
-                                double cachedDev = 0.0;
-                                bool canBatch = !skipCheck(seg) &&
-                                                TryProbePolySegment(
-                                                    seg, evaluator, tolByRatio, tolRatio, devTol,
-                                                    onlySplitAtFullyMultipleKnots, minKinkAngleDeg,
-                                                    out cachedConv, out cachedDev);
+                                try
+                                {
+                                    double cachedDev = 0.0;
+                                    bool canBatch = !skipCheck(seg) &&
+                                                    TryProbePolySegment(
+                                                        seg, evaluator, tolByRatio, tolRatio, devTol,
+                                                        onlySplitAtFullyMultipleKnots, minKinkAngleDeg,
+                                                        out cachedConv, out cachedDev);
 
-                                if (!canBatch)
+                                    if (!canBatch)
+                                    {
+                                        cachedConv?.Dispose();
+                                        cachedConv = null;
+                                        FlushBatch();
+                                        AppendSegmentSafe(newPc, seg);
+                                    }
+                                    else
+                                    {
+                                        if (batch.Count > 0 && ShouldBreakPolyCurveBatch(batch[batch.Count - 1], seg, batchSplitGuardMode, docAbsTol, minKinkAngleDeg))
+                                        {
+                                            FlushBatch();
+                                        }
+                                        batch.Add(seg);
+                                        batchCachedSingle.Add(cachedConv);
+                                        batchCachedDev.Add(cachedDev);
+                                        seg = null;
+                                        cachedConv = null;
+                                    }
+                                }
+                                finally
                                 {
                                     cachedConv?.Dispose();
-                                    FlushBatch();
-                                    AppendSegmentSafe(newPc, seg);
-                                    seg.Dispose();
-                                }
-                                else
-                                {
-                                    if (batch.Count > 0 && ShouldBreakPolyCurveBatch(batch[batch.Count - 1], seg, batchSplitGuardMode, docAbsTol, minKinkAngleDeg))
-                                    {
-                                        FlushBatch();
-                                    }
-                                    batch.Add(seg);
-                                    batchCachedSingle.Add(cachedConv);
-                                    batchCachedDev.Add(cachedDev);
+                                    seg?.Dispose();
                                 }
                                 CurveProgressScope.Report(1.0);
                             }
@@ -876,7 +892,16 @@ namespace CADacombs.Core.Curves
                     if (!hasUnmetTarget && !CurvesIdentical(seed, softSolved))
                         return softSolved;
 
-                    Curve fullSolved = RunSingleSmoothPass(distTol);
+                    Curve fullSolved;
+                    try
+                    {
+                        fullSolved = RunSingleSmoothPass(distTol);
+                    }
+                    catch
+                    {
+                        softSolved?.Dispose();
+                        throw;
+                    }
                     ContinuityTiers fullTiers = EvaluateContinuityTiers(fullSolved, docAbsTol);
                     bool noWorsening = fullTiers.Gap <= softTiers.Gap &&
                                        fullTiers.BelowG1 <= softTiers.BelowG1 &&
@@ -1249,6 +1274,8 @@ namespace CADacombs.Core.Curves
                     using (BeginStage(25.0))
                     {
                     Curve pureSmoothed = RunSmoothCandidate(preAnalyticSeed, allowedBez, allowedUni);
+                    try
+                    {
                     CurveProgressScope.Report(0.35);
                     ContinuityTiers pureTiers = EvaluateContinuityTiers(pureSmoothed, docAbsTol);
 
@@ -1263,27 +1290,30 @@ namespace CADacombs.Core.Curves
                         {
                             Curve standaloneLineRaw = lineRaw.DuplicateCurve();
                             lineRaw.Dispose();
-                            if (standaloneLineRaw != null && standaloneLineRaw.IsValid &&
-                                CurveMatchMath.GetMaximumDeviation(inputCurve, standaloneLineRaw) <= distTol)
+                            try
                             {
-                                Curve lineSmoothed = RunSmoothCandidate(standaloneLineRaw, allowedBez, allowedUni);
-                                if (CurveMatchMath.GetMaximumDeviation(inputCurve, lineSmoothed) <= distTol &&
-                                    MeetsContinuityBaseline(lineSmoothed, pureSmoothed, pureTiers, docAbsTol))
+                                if (standaloneLineRaw != null && standaloneLineRaw.IsValid &&
+                                    CurveMatchMath.GetMaximumDeviation(inputCurve, standaloneLineRaw) <= distTol)
                                 {
-                                    currentCurve.Dispose();
-                                    currentCurve = lineSmoothed;
-                                    analyticSeed.Dispose();
-                                    analyticSeed = standaloneLineRaw;
-                                    anyGeometricChange = true;
-                                    adoptedLines = true;
-                                }
-                                else
-                                {
-                                    lineSmoothed.Dispose();
-                                    standaloneLineRaw.Dispose();
+                                    Curve lineSmoothed = RunSmoothCandidate(standaloneLineRaw, allowedBez, allowedUni);
+                                    if (CurveMatchMath.GetMaximumDeviation(inputCurve, lineSmoothed) <= distTol &&
+                                        MeetsContinuityBaseline(lineSmoothed, pureSmoothed, pureTiers, docAbsTol))
+                                    {
+                                        currentCurve.Dispose();
+                                        currentCurve = lineSmoothed;
+                                        analyticSeed.Dispose();
+                                        analyticSeed = standaloneLineRaw;
+                                        standaloneLineRaw = null;
+                                        anyGeometricChange = true;
+                                        adoptedLines = true;
+                                    }
+                                    else
+                                    {
+                                        lineSmoothed.Dispose();
+                                    }
                                 }
                             }
-                            else
+                            finally
                             {
                                 standaloneLineRaw?.Dispose();
                             }
@@ -1320,19 +1350,23 @@ namespace CADacombs.Core.Curves
                                         PolyCurve subPc = ExtractPolyCurveSubRange(workingLineSeed, adjStart, adjCount);
                                         if (subPc == null) continue;
 
-                                        Curve convSub = ProcessSpans(
-                                            subPc, lineEval, cv => cv is LineCurve || cv is PolylineCurve,
-                                            false, 0.0, lineTol, minSegLen, 0.0, false, 0).Curve;
+                                        Curve standaloneConvSub = null;
+                                        try
+                                        {
+                                            Curve convSub = ProcessSpans(
+                                                subPc, lineEval, cv => cv is LineCurve || cv is PolylineCurve,
+                                                false, 0.0, lineTol, minSegLen, 0.0, false, 0).Curve;
 
-                                        if (convSub == null || ReferenceEquals(convSub, subPc))
+                                            if (convSub == null || ReferenceEquals(convSub, subPc))
+                                                continue;
+
+                                            standaloneConvSub = convSub.DuplicateCurve();
+                                            convSub.Dispose();
+                                        }
+                                        finally
                                         {
                                             subPc.Dispose();
-                                            continue;
                                         }
-
-                                        Curve standaloneConvSub = convSub.DuplicateCurve();
-                                        convSub.Dispose();
-                                        subPc.Dispose();
 
                                         PolyCurve trialSeed = ReplacePolyCurveSubRange(
                                             workingLineSeed, adjStart, adjCount, standaloneConvSub, docAbsTol, out int insertedCount);
@@ -1340,29 +1374,32 @@ namespace CADacombs.Core.Curves
 
                                         if (trialSeed == null) continue;
 
-                                        if (CurveMatchMath.GetMaximumDeviation(inputCurve, trialSeed) <= distTol)
+                                        try
                                         {
-                                            Curve trialSmoothed = RunSmoothCandidate(trialSeed, allowedBez, allowedUni);
-                                            if (CurveMatchMath.GetMaximumDeviation(inputCurve, trialSmoothed) <= distTol &&
-                                                MeetsContinuityBaseline(trialSmoothed, bestSmoothed, bestTiers, docAbsTol))
+                                            if (CurveMatchMath.GetMaximumDeviation(inputCurve, trialSeed) <= distTol)
                                             {
-                                                workingLineSeed.Dispose();
-                                                workingLineSeed = trialSeed;
-                                                bestSmoothed.Dispose();
-                                                bestSmoothed = trialSmoothed;
-                                                bestTiers = EvaluateContinuityTiers(bestSmoothed, docAbsTol);
-                                                indexShift += (insertedCount - adjCount);
-                                                adoptedLines = true;
-                                            }
-                                            else
-                                            {
-                                                trialSmoothed.Dispose();
-                                                trialSeed.Dispose();
+                                                Curve trialSmoothed = RunSmoothCandidate(trialSeed, allowedBez, allowedUni);
+                                                if (CurveMatchMath.GetMaximumDeviation(inputCurve, trialSmoothed) <= distTol &&
+                                                    MeetsContinuityBaseline(trialSmoothed, bestSmoothed, bestTiers, docAbsTol))
+                                                {
+                                                    workingLineSeed.Dispose();
+                                                    workingLineSeed = trialSeed;
+                                                    trialSeed = null;
+                                                    bestSmoothed.Dispose();
+                                                    bestSmoothed = trialSmoothed;
+                                                    bestTiers = EvaluateContinuityTiers(bestSmoothed, docAbsTol);
+                                                    indexShift += (insertedCount - adjCount);
+                                                    adoptedLines = true;
+                                                }
+                                                else
+                                                {
+                                                    trialSmoothed.Dispose();
+                                                }
                                             }
                                         }
-                                        else
+                                        finally
                                         {
-                                            trialSeed.Dispose();
+                                            trialSeed?.Dispose();
                                         }
                                     }
 
@@ -1392,13 +1429,15 @@ namespace CADacombs.Core.Curves
                             anyGeometricChange = true;
                         currentCurve.Dispose();
                         currentCurve = pureSmoothed;
-                    }
-                    else
-                    {
-                        pureSmoothed.Dispose();
+                        pureSmoothed = null;
                     }
 
                     CurveProgressScope.Report(1.0);
+                    }
+                    finally
+                    {
+                        pureSmoothed?.Dispose();
+                    }
                     } // end Stage 2 progress scope
 
                     baselineRef = currentCurve.DuplicateCurve();
@@ -1418,43 +1457,44 @@ namespace CADacombs.Core.Curves
                         {
                             Curve standaloneArcRaw = arcBatchRaw.DuplicateCurve();
                             arcBatchRaw.Dispose();
-                            if (standaloneArcRaw != null && standaloneArcRaw.IsValid &&
-                                CurveMatchMath.GetMaximumDeviation(inputCurve, standaloneArcRaw) <= distTol)
+                            try
                             {
-                                // If arcEval only converted exact rational-NURBS arcs (Dev <= 1e-6) and currentCurve
-                                // already converted all of them into ArcCurves during SmoothJoints (e.g. D1, D3),
-                                // skip re-running the identical smoothing solve.
-                                if (doSmoothJoints &&
-                                    arcBatchRes.Dev <= 1e-6 &&
-                                    CountRationalNurbsArcs(currentCurve) == 0 &&
-                                    CountArcCurves(currentCurve) >= CountArcCurves(standaloneArcRaw))
+                                if (standaloneArcRaw != null && standaloneArcRaw.IsValid &&
+                                    CurveMatchMath.GetMaximumDeviation(inputCurve, standaloneArcRaw) <= distTol)
                                 {
-                                    standaloneArcRaw.Dispose();
-                                    batchAccepted = true;
-                                }
-                                else
-                                {
-                                    Curve arcSolved = RunSmoothCandidate(standaloneArcRaw, allowedBez, allowedUni);
-                                    standaloneArcRaw.Dispose();
-
-                                    if (CurveMatchMath.GetMaximumDeviation(inputCurve, arcSolved) <= distTol &&
-                                        MeetsContinuityBaseline(arcSolved, baselineRef, baselineTiers, docAbsTol))
+                                    // If arcEval only converted exact rational-NURBS arcs (Dev <= 1e-6) and currentCurve
+                                    // already converted all of them into ArcCurves during SmoothJoints (e.g. D1, D3),
+                                    // skip re-running the identical smoothing solve.
+                                    if (doSmoothJoints &&
+                                        arcBatchRes.Dev <= 1e-6 &&
+                                        CountRationalNurbsArcs(currentCurve) == 0 &&
+                                        CountArcCurves(currentCurve) >= CountArcCurves(standaloneArcRaw))
                                     {
-                                        currentCurve.Dispose();
-                                        currentCurve = arcSolved;
-                                        baselineRef.Dispose();
-                                        baselineRef = currentCurve.DuplicateCurve();
-                                        baselineTiers = EvaluateContinuityTiers(baselineRef, docAbsTol);
-                                        anyGeometricChange = true;
                                         batchAccepted = true;
                                     }
                                     else
                                     {
-                                        arcSolved.Dispose();
+                                        Curve arcSolved = RunSmoothCandidate(standaloneArcRaw, allowedBez, allowedUni);
+
+                                        if (CurveMatchMath.GetMaximumDeviation(inputCurve, arcSolved) <= distTol &&
+                                            MeetsContinuityBaseline(arcSolved, baselineRef, baselineTiers, docAbsTol))
+                                        {
+                                            currentCurve.Dispose();
+                                            currentCurve = arcSolved;
+                                            baselineRef.Dispose();
+                                            baselineRef = currentCurve.DuplicateCurve();
+                                            baselineTiers = EvaluateContinuityTiers(baselineRef, docAbsTol);
+                                            anyGeometricChange = true;
+                                            batchAccepted = true;
+                                        }
+                                        else
+                                        {
+                                            arcSolved.Dispose();
+                                        }
                                     }
                                 }
                             }
-                            else
+                            finally
                             {
                                 standaloneArcRaw?.Dispose();
                             }
@@ -1504,23 +1544,30 @@ namespace CADacombs.Core.Curves
                                     candArc.Dispose();
                                     if (trialPc == null) continue;
 
-                                    Curve trialSolved = RunSmoothCandidate(trialPc, allowedBez, allowedUni);
-                                    if (CurveMatchMath.GetMaximumDeviation(inputCurve, trialSolved) <= distTol &&
-                                        MeetsContinuityBaseline(trialSolved, baselineRef, baselineTiers, docAbsTol))
+                                    try
                                     {
-                                        workingSeed.Dispose();
-                                        workingSeed = trialPc;
-                                        currentCurve.Dispose();
-                                        currentCurve = trialSolved;
-                                        baselineRef.Dispose();
-                                        baselineRef = currentCurve.DuplicateCurve();
-                                        baselineTiers = EvaluateContinuityTiers(baselineRef, docAbsTol);
-                                        anyGeometricChange = true;
+                                        Curve trialSolved = RunSmoothCandidate(trialPc, allowedBez, allowedUni);
+                                        if (CurveMatchMath.GetMaximumDeviation(inputCurve, trialSolved) <= distTol &&
+                                            MeetsContinuityBaseline(trialSolved, baselineRef, baselineTiers, docAbsTol))
+                                        {
+                                            workingSeed.Dispose();
+                                            workingSeed = trialPc;
+                                            trialPc = null;
+                                            currentCurve.Dispose();
+                                            currentCurve = trialSolved;
+                                            baselineRef.Dispose();
+                                            baselineRef = currentCurve.DuplicateCurve();
+                                            baselineTiers = EvaluateContinuityTiers(baselineRef, docAbsTol);
+                                            anyGeometricChange = true;
+                                        }
+                                        else
+                                        {
+                                            trialSolved.Dispose();
+                                        }
                                     }
-                                    else
+                                    finally
                                     {
-                                        trialSolved.Dispose();
-                                        trialPc.Dispose();
+                                        trialPc?.Dispose();
                                     }
                                 }
                             }

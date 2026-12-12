@@ -51,7 +51,6 @@ namespace CADacombs.Core.Curves
         public static int MaxInternalContinuity { get; set; } = 2;
 
         public static int PreviewThickness { get; set; } = 5;
-        public static int AutoPreviewTimeout { get; set; } = 3;
 
         // Viewport diagnostic overlay options (0 = All, 1 = Unmet / fallback, 2 = Off)
         public static int JointPinMode { get; set; } = 0;
@@ -163,7 +162,6 @@ namespace CADacombs.Core.Curves
             DuplicateAttributes = true;
 
             PreviewThickness = 5;
-            AutoPreviewTimeout = 3;
             JointPinMode = 0;
             ShowInternalKnotDots = true;
             ShowMaxDevCallout = true;
@@ -220,7 +218,6 @@ namespace CADacombs.Core.Curves
             MaxInternalContinuity = settings.GetInteger("SmoothJoints_MaxInternalContinuity", MaxInternalContinuity) == 3 ? 3 : 2;
 
             PreviewThickness = Math.Max(1, Math.Min(100, settings.GetInteger("SmoothJoints_PreviewThickness", PreviewThickness)));
-            AutoPreviewTimeout = Math.Max(1, Math.Min(60, settings.GetInteger("SmoothJoints_AutoPreviewTimeout", AutoPreviewTimeout)));
             JointPinMode = Math.Max(0, Math.Min(2, settings.GetInteger("SmoothJoints_JointPinMode", JointPinMode)));
             ShowInternalKnotDots = settings.GetBool("SmoothJoints_ShowInternalKnotDots", ShowInternalKnotDots);
             ShowMaxDevCallout = settings.GetBool("SmoothJoints_ShowMaxDevCallout", ShowMaxDevCallout);
@@ -262,7 +259,6 @@ namespace CADacombs.Core.Curves
             settings.SetInteger("SmoothJoints_MaxInternalContinuity", MaxInternalContinuity);
 
             settings.SetInteger("SmoothJoints_PreviewThickness", PreviewThickness);
-            settings.SetInteger("SmoothJoints_AutoPreviewTimeout", AutoPreviewTimeout);
             settings.SetInteger("SmoothJoints_JointPinMode", JointPinMode);
             settings.SetBool("SmoothJoints_ShowInternalKnotDots", ShowInternalKnotDots);
             settings.SetBool("SmoothJoints_ShowMaxDevCallout", ShowMaxDevCallout);

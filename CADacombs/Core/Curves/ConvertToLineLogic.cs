@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using Rhino;
@@ -15,7 +15,9 @@ namespace CADacombs.Core.Curves
             GeometryBase geom,
             double docTol,
             double? overrideDevTol = null,
-            double? overrideMinLen = null)
+            double? overrideMinLen = null,
+            bool? overrideTolByRatio = null,
+            bool? overrideProcessArcs = null)
         {
             if (geom == null)
                 return (null, 0.0, "Geometry not found! It will be skipped.");
@@ -39,11 +41,18 @@ namespace CADacombs.Core.Curves
                 if (crv.IsClosed)
                     return (null, 0.0, $"Skipped closed {crv.GetType().Name}.");
 
-                if (!ConvertToLineOptions.ProcessArcs && crv is ArcCurve)
+                bool processArcs = overrideProcessArcs ?? ConvertToLineOptions.ProcessArcs;
+
+                if (!processArcs && crv is ArcCurve)
                     return (null, 0.0, "Skipped ArcCurve.");
 
-                if (!ConvertToLineOptions.ProcessArcs && crv.IsArc(docTol))
+                if (!processArcs && crv.IsArc(docTol))
                     return (null, 0.0, "Skipped NurbsCurve that can be converted to ArcCurve within tolerance.");
+
+                // INVARIANT: OpenNURBS PolyCurve.IsArc(tol) returns false for multi-segment co-circular PolyCurves.
+                // Check IsPolyCurveSingleArc whenever !processArcs so split shallow arcs never collapse to a LineCurve.
+                if (!processArcs && crv is PolyCurve arcPoly && IsPolyCurveSingleArc(arcPoly, docTol))
+                    return (null, 0.0, "Skipped PolyCurve composed of co-circular arc segments.");
 
                 var lineCurve = new LineCurve(crv.PointAtStart, crv.PointAtEnd);
                 double lineLength = lineCurve.GetLength();
@@ -56,8 +65,9 @@ namespace CADacombs.Core.Curves
                 }
 
                 double devTol = overrideDevTol ?? ConvertToLineOptions.DevTol;
+                bool useTolByRatio = overrideTolByRatio ?? ConvertToLineOptions.TolByRatio;
                 double effDocTol = docTol > RhinoMath.ZeroTolerance ? docTol : 1e-4;
-                double sampleTol = ConvertToLineOptions.TolByRatio
+                double sampleTol = useTolByRatio
                     ? Math.Max(1e-7, 0.1 * effDocTol)
                     : Math.Max(1e-7, Math.Min(0.1 * devTol, 0.1 * effDocTol));
 
@@ -70,7 +80,7 @@ namespace CADacombs.Core.Curves
 
                 int prec = RhinoDoc.ActiveDoc != null ? RhinoDoc.ActiveDoc.ModelDistanceDisplayPrecision : 4;
 
-                if (ConvertToLineOptions.TolByRatio)
+                if (useTolByRatio)
                 {
                     double ratio = maxDev > 0.0 ? lineLength / maxDev : double.MaxValue;
                     if (ratio < ConvertToLineOptions.TolRatio)
@@ -286,6 +296,80 @@ namespace CADacombs.Core.Curves
                 }
                 logs.Add("Failed to add new curve to document.");
                 return false;
+            }
+        }
+
+        private static bool IsPolyCurveSingleArc(PolyCurve pc, double tol)
+        {
+            if (pc == null || pc.SegmentCount < 1)
+                return false;
+
+            double effTol = tol > RhinoMath.ZeroTolerance ? tol : 1e-6;
+            if (pc.IsLinear(effTol))
+                return false;
+
+            List<Curve> leaves = CurveConvertUtils.CollectUnnestedSegments(pc);
+            if (leaves == null || leaves.Count == 0)
+                return false;
+
+            try
+            {
+                Arc firstArc = Arc.Unset;
+                Curve prevSeg = null;
+
+                for (int i = 0; i < leaves.Count; i++)
+                {
+                    Curve seg = leaves[i];
+                    if (seg == null) return false;
+
+                    Arc segArc;
+                    if (seg is ArcCurve ac)
+                    {
+                        segArc = ac.Arc;
+                    }
+                    else if (!seg.TryGetArc(out segArc, effTol))
+                    {
+                        return false;
+                    }
+
+                    if (!segArc.IsValid)
+                        return false;
+
+                    if (i == 0)
+                    {
+                        firstArc = segArc;
+                    }
+                    else
+                    {
+                        double radTol = Math.Max(effTol, 1e-4 * Math.Max(1.0, firstArc.Radius));
+                        if (Math.Abs(segArc.Radius - firstArc.Radius) > radTol ||
+                            segArc.Center.DistanceTo(firstArc.Center) > radTol ||
+                            Math.Abs(firstArc.Plane.DistanceTo(segArc.Center)) > effTol ||
+                            Math.Abs(Math.Abs(firstArc.Plane.ZAxis * segArc.Plane.ZAxis) - 1.0) > 1e-4)
+                        {
+                            return false;
+                        }
+
+                        if (prevSeg != null)
+                        {
+                            Vector3d tPrev = prevSeg.TangentAtEnd;
+                            Vector3d tCur = seg.TangentAtStart;
+                            if (!tPrev.IsTiny() && !tCur.IsTiny() &&
+                                RhinoMath.ToDegrees(Vector3d.VectorAngle(tPrev, tCur)) > 1.0)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+
+                    prevSeg = seg;
+                }
+
+                return firstArc.IsValid;
+            }
+            finally
+            {
+                CurveConvertUtils.DisposeAll(leaves);
             }
         }
     }

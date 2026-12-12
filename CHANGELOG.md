@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Note: Legacy spb_ prefixes were standardized to cc_ during the C# suite refactor.
 
+## [0.2.12] - 2026-12-11
+
+### Added
+- `ccConnectCrv`: Added a new curve-connection command (`ConnectCurveCommand`, `CurveConnectLogic`) to smoothly extend or trim curve ends to meet at their intersection. Supports two-curve connections, single-curve self-closing, pick-side trimming, optional `ClosestPointFallback` for 3D skew or non-intersecting curves, primitive type preservation (`LineCurve`, `ArcCurve`, `PolylineCurve`, `NurbsCurve`), arc sweep capping ($1.96\pi$), and strict shared-plane 3D planarity locking (`PlanarityLockUtils`).
+- `ccSmoothPolycrvJoints`: Added an interactive Eto dialog (`SmoothPolycurveJointsDialog`) with a live viewport display conduit (`SmoothPolycurveJointsConduit`), `PersistentSettings` persistence, chained multi-curve group handling, per-curve-type controls (`Lines`, `Arcs`, `NURBS`), and expanded G1/G2/G3 smoothing routines.
+- `ccMatchCrv`: Refactored the math backend into modular partial files (`CurveMatchMath.Primitives.cs`, `CurveMatchMath.Nurbs.cs`, `CurveMatchMath.Compound.cs`) and added dedicated analytical solvers for Line–Line, Arc–Line, Arc–Arc, and hybrid Primitive–NURBS matching (`Lines` / `Arcs` modes: `Lock`, `Keep as line` / `Keep as arc`, `Convert to NURBS`).
+- `ccMatchCrv`: Added `NURBS` `Extend/Trim` mode (zero knot additions, preserving exact knot multiplicities), compound curve (`PolylineCurve` / `PolyCurve`) end-segment unwrap/re-wrap support, exact 3D G3 boundary matching, and strict 3D shared-plane planarity locking.
+- `ccConvertCrvToBezier`: Added `PreserveEnds` (`Position`, `Tangency`, `Curvature`), `MatchInputDegree`, `ConvertToNonrational`, `PolycurveMode` (`Segments` / `Whole`), `DevTolPresets`, and an inverted `ObjectFilter` inclusion menu (`Lines`, `Arcs`, `OtherConical`, `Rational`, `Beziers`).
+- `ccConvertCrvToBezier`: Added analytical G2 (degree $\ge 5$) and exact 3D G3 (degree $\ge 7$) Bezier fitters with tolerance-aware control-polygon fairness, fast Gauss-Newton/minimax cubic bulge fitting, exact uniform-weight de-rationalization, and exact degree elevation for existing Beziers.
+- `ccConvertCrvToUniform`: Replaced single-pass knot regularization with a multi-method uniform B-spline solver competing exact Boehm knot-insertion subdivision, in-place knot regularization (rational and non-rational), OpenNURBS `Rebuild`, and constrained least-squares/Gauss-Newton refitting. Added `PreserveEnds`, `IncreaseSpansAsNeeded`, `MaxSpans`, `ConvertToNonrational`, `DevTolPresets`, and `ObjectFilter -> PolycurveSegs`.
+- `ccConvertCrvToLine` & `ccConvertCrvToArc`: Added `PolycurveMode` (`Segments` / `Whole`), `DevTolPresets`, negative-number reset to defaults, `BrepEdge` handling, and automatic cross-document unit rescaling (`SyncForDocument` via `CurveConvertUtils`).
+- `ccRemoveCrvKnots`: Added global piecewise-Bezier $C^1$ domain matching ($D(M) = D(R) \cdot \frac{L(M)}{L(R)}$, including rational end-weight ratios) to `KnotRemovalUtils.OptimizeKnots` alongside incremental split/normalize/rejoin for full-multiplicity knots.
+- `ccSimplifyCrv`: Synced the upgraded Line, Arc, Bezier, Uniform, and joint-smoothing solvers into the simplification pipeline, added micro-segment/sliver absorption (`MicroSegmentAbsorber`), improved `LineCurve` segment acquisition, and added global minimum kink angle enforcement and `PolyCurve` segment-boundary preservation in `SpanConversionUtils`.
+
+### Changed
+- `ccConvertCrvToArc`: Replaced `MaxRadius` with `MinArcBulge` and standardized option naming to `DeleteInput`.
+- `ccConvertCrvToLine`: Removed `Process2PtNurbs`, standardized option naming to `DeleteInput`, and added explicit `overrideTolByRatio` and `overrideProcessArcs` parameters to `ConvertToLineLogic.GetLineCurve`.
+- `ccMatchCrv`: Restricted selection to open curves (`GeometryAttributeFilter.OpenCurve`), updated dialog labels and controls (`Lines`, `Arcs`, `NURBS`, `DeleteInput`, `Reject added inflections`, `Preserve knot continuity`), and switched average deviation reporting to evaluate the modified end segment on compound curves.
+- **Reporting & Utilities:** Standardized numeric formatting across curve and surface commands (`ccGCon`, `ccRadiusMinima`, `ccRemoveCrvKnots`, `ccMatchCrv`, `ccConvertCrvTo*`, `ccConformSrf`, `ccDrape`) using `FormatUtils.FormatForReport` and `FormatUtils.FormatForInput`, and extracted shared tolerance/unit/PolyCurve helpers into `CurveConvertUtils`.
+
+### Fixed
+- `ccRemoveCrvKnots`: Replaced direct OpenNURBS `SetEndCondition(Curvature)` restoration in `KnotRemovalUtils`—which zeroed tangential acceleration ($C''(t) \cdot T = 0$) and caused large deviation spikes on multi-span curves—with exact minimum-shift G1/G2 boundary projection (`TryApplyMinimumShiftEndCondition`) and strict per-end continuity verification (`IsEndConditionSatisfied`), preventing silent `Curvature` $\rightarrow$ `Tangency` downgrades on `< 6` CV curves.
+- `ccConnectCrv`: Fixed diverging curves with `ClosestPointFallback=Yes` falsely reporting success with unchanged curves when `ClosestPoints` clamped to untouched opposite ends.
+- `ccConvertCrvToLine` & `ccSimplifyCrv`: Prevented static `ConvertToLineOptions.ProcessArcs` and `TolByRatio` values from leaking into `MicroSegmentAbsorber`, and added multi-segment co-circular arc detection (`IsPolyCurveSingleArc`) so split shallow arcs are not flattened into `LineCurve`s.
+- `ccConvertCrvToBezier`: Fixed non-rational Degree-2 Beziers being skipped as conics when `OtherConical=No` and `Beziers=Yes`, and aligned Method 0 (`MakeNonRational`) and Method C (`Rebuild`) with the active `evalRef` and tolerance checks.
+- `ccMatchCrv`: Guarded `MatchCurveDialog` typing timers and `AsyncInvoke` callbacks against post-close execution and null `ActiveDoc`, and wrapped CLI `RedrawEnabled` restoration and result curve disposal in `try/finally`.
+- `ccSmoothPolycrvJoints` & `ccSimplifyCrv`: Hardened Eto/WPF dialog lifecycle handling (minimizing/restoring `Shown` re-entry, mid-solve `OK`/`Cancel` races, and deterministic native geometry disposal on cancel/abort).
+
 ## [0.2.11] - 2026-11-12
 
 ### Added

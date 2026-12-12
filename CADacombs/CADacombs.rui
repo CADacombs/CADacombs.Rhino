@@ -13,15 +13,14 @@
         <text><locale_1033>Surfaces (cc)</locale_1033></text>
         <tool_bar_id>274aafc3-84b3-47a6-86af-dac682ff0c84</tool_bar_id>
       </tool_bar_group_item>
-      <dock_bar_info dpi_scale="150" dock_bar="False" docking="False" horz="False" visible="True" floating="True" mru_float_style="0" bar_id="0" mru_width="0" dock_location_u="0" dock_location="left" />
+      <dock_bar_info dpi_scale="100" dock_bar="False" docking="False" horz="False" visible="True" floating="True" mru_float_style="0" bar_id="0" mru_width="0" dock_location_u="0" dock_location="left" float_size="290,110" />
     </tool_bar_group>
   </tool_bar_groups>
-  
+
   <tool_bars>
     <!-- 1. SURFACES TOOLBAR -->
     <tool_bar guid="274aafc3-84b3-47a6-86af-dac682ff0c84" bitmap_id="274aafc3-84b3-47a6-86af-dac682ff0c84">
       <text><locale_1033>Surfaces (cc)</locale_1033></text>
-      <!-- Sequenced per request -->
       <tool_bar_item guid="a1b2c3d4-0000-0000-0000-000000000001">
         <text><locale_1033>EdgeSrf</locale_1033></text>
         <left_macro_id>a1b2c3d4-0000-0000-0000-000000000002</left_macro_id>
@@ -29,6 +28,7 @@
       <tool_bar_item guid="d1a1b2c3-1234-4321-a1b2-c3d4e5f6a7b8">
         <text><locale_1033>Drape</locale_1033></text>
         <left_macro_id>d1a1b2c3-1234-4321-a1b2-c3d4e5f6a7b9</left_macro_id>
+        <right_macro_id>d1a1b2c3-1234-4321-a1b2-c3d4e5f6a7bb</right_macro_id>
       </tool_bar_item>
       <tool_bar_item guid="d0000001-0000-0000-0000-000000000022">
         <text><locale_1033>ProjectSrf</locale_1033></text>
@@ -42,6 +42,7 @@
       <tool_bar_item guid="2f15babb-70f3-4ff0-a57e-bb47a54057b5">
         <text><locale_1033>EndBulgeSrf</locale_1033></text>
         <left_macro_id>2f15babb-70f3-4ff0-a57e-bb47a54057b6</left_macro_id>
+        <right_macro_id>2f15babb-70f3-4ff0-a57e-bb47a54057b8</right_macro_id>
       </tool_bar_item>
       <tool_bar_item guid="f0c5d253-d2fc-4e29-9b4b-1d4bb72c8a64">
         <text><locale_1033>About</locale_1033></text>
@@ -52,7 +53,6 @@
     <!-- 2. CURVES TOOLBAR -->
     <tool_bar guid="11111111-2222-3333-4444-555555555555" bitmap_id="11111111-2222-3333-4444-555555555555">
       <text><locale_1033>Curves (cc)</locale_1033></text>
-      <!-- Sequenced per request -->
       <tool_bar_item guid="c0000001-0000-0000-0000-000000000006">
         <text><locale_1033>ToLine</locale_1033></text>
         <left_macro_id>e0000001-0000-0000-0000-000000000006</left_macro_id>
@@ -73,21 +73,29 @@
         <text><locale_1033>RemoveKnots</locale_1033></text>
         <left_macro_id>e0000001-0000-0000-0000-000000000007</left_macro_id>
       </tool_bar_item>
+      <tool_bar_item guid="c0000001-0000-0000-0000-000000000018">
+        <text><locale_1033>ConnectCrv</locale_1033></text>
+        <left_macro_id>e0000001-0000-0000-0000-000000000018</left_macro_id>
+      </tool_bar_item>
       <tool_bar_item guid="c0000001-0000-0000-0000-000000000014">
         <text><locale_1033>MatchCrv</locale_1033></text>
         <left_macro_id>e0000001-0000-0000-0000-000000000014</left_macro_id>
+        <right_macro_id>e0000002-0000-0000-0000-000000000014</right_macro_id>
       </tool_bar_item>
       <tool_bar_item guid="c0000001-0000-0000-0000-000000000015">
         <text><locale_1033>SmoothJoints</locale_1033></text>
         <left_macro_id>e0000001-0000-0000-0000-000000000015</left_macro_id>
+        <right_macro_id>e0000002-0000-0000-0000-000000000015</right_macro_id>
       </tool_bar_item>
       <tool_bar_item guid="c0000001-0000-0000-0000-000000000008">
         <text><locale_1033>Simplify</locale_1033></text>
         <left_macro_id>e0000001-0000-0000-0000-000000000008</left_macro_id>
+        <right_macro_id>e0000002-0000-0000-0000-000000000008</right_macro_id>
       </tool_bar_item>
       <tool_bar_item guid="c0000001-0000-0000-0000-000000000009">
         <text><locale_1033>EndBulgeCrv</locale_1033></text>
         <left_macro_id>2f15babb-70f3-4ff0-a57e-bb47a54057b4</left_macro_id>
+        <right_macro_id>2f15babb-70f3-4ff0-a57e-bb47a54057b7</right_macro_id>
       </tool_bar_item>
       <tool_bar_item guid="c0000001-0000-0000-0000-000000000012">
         <text><locale_1033>SelUniform</locale_1033></text>
@@ -112,7 +120,7 @@
       </tool_bar_item>
     </tool_bar>
   </tool_bars>
-  
+
   <macros>
     <!-- Surface Macros -->
     <macro_item guid="a1b2c3d4-0000-0000-0000-000000000002" bitmap_id="a1b2c3d4-0000-0000-0000-000000000003">
@@ -129,6 +137,14 @@
       <button_text><locale_1033>Drape</locale_1033></button_text>
       <menu_text><locale_1033>ccDrape</locale_1033></menu_text>
       <script>! _ccDrape</script>
+    </macro_item>
+
+    <macro_item guid="d1a1b2c3-1234-4321-a1b2-c3d4e5f6a7bb" bitmap_id="d1a1b2c3-1234-4321-a1b2-c3d4e5f6a7ba">
+      <text><locale_1033>Macro.-ccDrape</locale_1033></text>
+      <tooltip><locale_1033>-ccDrape</locale_1033></tooltip>
+      <button_text><locale_1033>-Drape</locale_1033></button_text>
+      <menu_text><locale_1033>-ccDrape</locale_1033></menu_text>
+      <script>! _-ccDrape</script>
     </macro_item>
 
     <macro_item guid="d0000001-0000-0000-0000-000000000021" bitmap_id="d0000001-0000-0000-0000-000000000020">
@@ -163,7 +179,7 @@
       <menu_text><locale_1033>ccEndBulge</locale_1033></menu_text>
       <script>! _ccEndBulge</script>
     </macro_item>
-    
+
     <macro_item guid="2f15babb-70f3-4ff0-a57e-bb47a54057b4" bitmap_id="2f15babb-70f3-4ff0-a57e-bb47a54057b3">
       <text><locale_1033>Macro.ccEndBulgeCrv</locale_1033></text>
       <tooltip><locale_1033>ccEndBulgeCrv</locale_1033></tooltip>
@@ -171,13 +187,29 @@
       <menu_text><locale_1033>ccEndBulgeCrv</locale_1033></menu_text>
       <script>! _ccEndBulgeCrv</script>
     </macro_item>
-    
+
+    <macro_item guid="2f15babb-70f3-4ff0-a57e-bb47a54057b7" bitmap_id="2f15babb-70f3-4ff0-a57e-bb47a54057b3">
+      <text><locale_1033>Macro.-ccEndBulgeCrv</locale_1033></text>
+      <tooltip><locale_1033>-ccEndBulgeCrv</locale_1033></tooltip>
+      <button_text><locale_1033>-EndBulgeCrv</locale_1033></button_text>
+      <menu_text><locale_1033>-ccEndBulgeCrv</locale_1033></menu_text>
+      <script>! _-ccEndBulgeCrv</script>
+    </macro_item>
+
     <macro_item guid="2f15babb-70f3-4ff0-a57e-bb47a54057b6" bitmap_id="2f15babb-70f3-4ff0-a57e-bb47a54057b3">
       <text><locale_1033>Macro.ccEndBulgeSrf</locale_1033></text>
       <tooltip><locale_1033>ccEndBulgeSrf</locale_1033></tooltip>
       <button_text><locale_1033>EndBulgeSrf</locale_1033></button_text>
       <menu_text><locale_1033>ccEndBulgeSrf</locale_1033></menu_text>
       <script>! _ccEndBulgeSrf</script>
+    </macro_item>
+
+    <macro_item guid="2f15babb-70f3-4ff0-a57e-bb47a54057b8" bitmap_id="2f15babb-70f3-4ff0-a57e-bb47a54057b3">
+      <text><locale_1033>Macro.-ccEndBulgeSrf</locale_1033></text>
+      <tooltip><locale_1033>-ccEndBulgeSrf</locale_1033></tooltip>
+      <button_text><locale_1033>-EndBulgeSrf</locale_1033></button_text>
+      <menu_text><locale_1033>-ccEndBulgeSrf</locale_1033></menu_text>
+      <script>! _-ccEndBulgeSrf</script>
     </macro_item>
 
     <macro_item guid="ff533a46-e2ab-4403-8840-610837ad1d37" bitmap_id="ff533a46-e2ab-4403-8840-610837ad1d37">
@@ -245,6 +277,14 @@
       <script>! _ccRemoveCrvKnots</script>
     </macro_item>
 
+    <macro_item guid="e0000001-0000-0000-0000-000000000018" bitmap_id="d0000001-0000-0000-0000-000000000018">
+      <text><locale_1033>Macro.ccConnectCrv</locale_1033></text>
+      <tooltip><locale_1033>ccConnectCrv</locale_1033></tooltip>
+      <button_text><locale_1033>ConnectCrv</locale_1033></button_text>
+      <menu_text><locale_1033>ccConnectCrv</locale_1033></menu_text>
+      <script>! _ccConnectCrv</script>
+    </macro_item>
+
     <macro_item guid="e0000001-0000-0000-0000-000000000008" bitmap_id="d0000001-0000-0000-0000-000000000008">
       <text><locale_1033>Macro.ccSimplifyCrv</locale_1033></text>
       <tooltip><locale_1033>ccSimplifyCrv</locale_1033></tooltip>
@@ -252,7 +292,15 @@
       <menu_text><locale_1033>ccSimplifyCrv</locale_1033></menu_text>
       <script>! _ccSimplifyCrv</script>
     </macro_item>
-    
+
+    <macro_item guid="e0000002-0000-0000-0000-000000000008" bitmap_id="d0000001-0000-0000-0000-000000000008">
+      <text><locale_1033>Macro.-ccSimplifyCrv</locale_1033></text>
+      <tooltip><locale_1033>-ccSimplifyCrv</locale_1033></tooltip>
+      <button_text><locale_1033>-Simplify</locale_1033></button_text>
+      <menu_text><locale_1033>-ccSimplifyCrv</locale_1033></menu_text>
+      <script>! _-ccSimplifyCrv</script>
+    </macro_item>
+
     <macro_item guid="e0000001-0000-0000-0000-000000000011" bitmap_id="d0000001-0000-0000-0000-000000000011">
       <text><locale_1033>Macro.ccConvertCrvToUniform</locale_1033></text>
       <tooltip><locale_1033>ccConvertCrvToUniform</locale_1033></tooltip>
@@ -269,7 +317,6 @@
       <script>! _ccSelUniformNurbsCrv</script>
     </macro_item>
 
-    <!-- New Additional Curve Analysis/Modification Macros -->
     <macro_item guid="e0000001-0000-0000-0000-000000000014" bitmap_id="d0000001-0000-0000-0000-000000000014">
       <text><locale_1033>Macro.ccMatchCrv</locale_1033></text>
       <tooltip><locale_1033>ccMatchCrv</locale_1033></tooltip>
@@ -278,12 +325,28 @@
       <script>! _ccMatchCrv</script>
     </macro_item>
 
+    <macro_item guid="e0000002-0000-0000-0000-000000000014" bitmap_id="d0000001-0000-0000-0000-000000000014">
+      <text><locale_1033>Macro.-ccMatchCrv</locale_1033></text>
+      <tooltip><locale_1033>-ccMatchCrv</locale_1033></tooltip>
+      <button_text><locale_1033>-MatchCrv</locale_1033></button_text>
+      <menu_text><locale_1033>-ccMatchCrv</locale_1033></menu_text>
+      <script>! _-ccMatchCrv</script>
+    </macro_item>
+
     <macro_item guid="e0000001-0000-0000-0000-000000000015" bitmap_id="d0000001-0000-0000-0000-000000000015">
       <text><locale_1033>Macro.ccSmoothPolycrvJoints</locale_1033></text>
       <tooltip><locale_1033>ccSmoothPolycrvJoints</locale_1033></tooltip>
       <button_text><locale_1033>SmoothJoints</locale_1033></button_text>
       <menu_text><locale_1033>ccSmoothPolycrvJoints</locale_1033></menu_text>
       <script>! _ccSmoothPolycrvJoints</script>
+    </macro_item>
+
+    <macro_item guid="e0000002-0000-0000-0000-000000000015" bitmap_id="d0000001-0000-0000-0000-000000000015">
+      <text><locale_1033>Macro.-ccSmoothPolycrvJoints</locale_1033></text>
+      <tooltip><locale_1033>-ccSmoothPolycrvJoints</locale_1033></tooltip>
+      <button_text><locale_1033>-SmoothJoints</locale_1033></button_text>
+      <menu_text><locale_1033>-ccSmoothPolycrvJoints</locale_1033></menu_text>
+      <script>! _-ccSmoothPolycrvJoints</script>
     </macro_item>
 
     <macro_item guid="e0000001-0000-0000-0000-000000000016" bitmap_id="d0000001-0000-0000-0000-000000000016">
@@ -302,7 +365,7 @@
       <script>! _ccRadiusMinima</script>
     </macro_item>
   </macros>
-  
+
   <icons>
     <icon guid="274aafc3-84b3-47a6-86af-dac682ff0c84" name="ccSurfacesToolbar.svg">
       <light><svg width="48" height="48" version="1.1" viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg">
@@ -437,7 +500,7 @@
         <rect x="22" y="20" width="4" height="14" fill="#000000" fill-dark="#FFFFFF"/>
       </svg></light>
     </icon>
-    
+
     <icon guid="d0000001-0000-0000-0000-000000000001" name="ccGCon.svg">
       <light><svg width="48" height="48" version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
         <path d="M 6 32 Q 16 8 24 24 T 42 16" fill="none" stroke="#000000" stroke-dark="#FFFFFF" stroke-width="4" stroke-linecap="round"/>
@@ -499,6 +562,16 @@
       </svg></light>
     </icon>
 
+    <icon guid="d0000001-0000-0000-0000-000000000018" name="ccConnectCrv.svg">
+      <light><svg width="48" height="48" version="1.1" viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg">
+        <path d="M 34.3,12.3 L 35.1,8.7 M 35.6,6.7 L 36.4,3.4" fill="none" stroke="#888888" stroke-dark="#AAAAAA" stroke-width="3"/>
+        <path d="M 5.0,31.0 Q 8.7,25.7 14.1,22.5" fill="none" stroke="#000000" stroke-dark="#FFFFFF" stroke-width="4" stroke-linecap="round"/>
+        <path d="M 18.0,43.0 Q 30.0,31.0 33.0,18.0" fill="none" stroke="#000000" stroke-dark="#FFFFFF" stroke-width="4" stroke-linecap="round"/>
+        <path d="M 17.4,20.8 Q 19.3,20.0 21.4,19.5 M 23.1,19.0 Q 25.1,18.6 27.2,18.3" fill="none" stroke="#0055FF" stroke-dark="#66B2FF" stroke-width="3.5"/>
+        <circle cx="33" cy="18" r="4" fill="#0055FF" fill-dark="#66B2FF"/>
+      </svg></light>
+    </icon>
+
     <icon guid="d0000001-0000-0000-0000-000000000008" name="ccSimplify.svg">
       <light><svg width="48" height="48" version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
         <path d="M 4 36 Q 12 24 24 36 T 44 36" fill="none" stroke="#888888" stroke-dark="#AAAAAA" stroke-width="2" stroke-dasharray="2,2"/>
@@ -522,8 +595,6 @@
       </svg></light>
     </icon>
 
-    <!-- NEW 4 ICONS -->
-    
     <icon guid="d0000001-0000-0000-0000-000000000014" name="ccMatchCrv.svg">
       <light><svg width="48" height="48" version="1.1" viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg">
         <line x1="8" y1="24" x2="40" y2="24" stroke="#888888" stroke-dark="#AAAAAA" stroke-width="2" stroke-dasharray="4,2"/>
@@ -558,9 +629,8 @@
         <circle cx="24" cy="13" r="4" fill="#E00000" fill-dark="#CC0000"/>
       </svg></light>
     </icon>
-
   </icons>
-  
+
   <bitmaps>
     <small_bitmap item_width="0" item_height="0" />
     <normal_bitmap item_width="0" item_height="0" />

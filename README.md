@@ -1,6 +1,6 @@
 # CADacombs for Rhino
 
-A growing collection of NURBS curve and surface modeling and analysis tools for tools for Rhinoceros 3D.
+A growing collection of NURBS curve and surface modeling and analysis tools for Rhinoceros 3D.
 
 ---
 
@@ -8,21 +8,43 @@ A growing collection of NURBS curve and surface modeling and analysis tools for 
 
 ### Curve Commands
 
-#### ccConvertCrvToArc
-Converts planar curve spans or entire curves into exact arc segments within tolerance.
-
-#### ccConvertCrvToBezier
-converts multi-span NURBS curves into single-span Bezier curves.
+#### ccConnectCrv
+Smoothly extends or trims curve ends to meet at their intersection.
 
 **Key Features:**
-* **Adaptive Cubic Bulge-Fitting:** Uses high-speed iterative tangent-sliding loops for degree-3 targets.
-* **Fallback Engine:** Employs native rebuild fallbacks for arbitrary target degrees, enforcing strict tangency preservation and deviation limits.
+* **Two-Curve & Self-Connect Modes:** Connects two separate open curves or closes a single open curve (`PolyCurve`, `PolylineCurve`, or single-segment curve) onto itself.
+* **Pick-Side Trimming:** Uses pick locations to determine which side of an intersection to retain.
+* **Closest-Point Fallback:** Optional `ClosestPointFallback` brings 3D skew or non-intersecting curves to their closest approach while rejecting parallel or diverging cases.
+* **Primitive & Planarity Preservation:** Preserves `LineCurve`, `ArcCurve` (with a $1.96\pi$ sweep cap), `PolylineCurve`, and `NurbsCurve` types, and enforces strict shared-plane 3D planarity when inputs are coplanar.
+
+#### ccConvertCrvToArc
+Converts curves, `BrepEdge`s, or individual `PolyCurve` segments into exact circular `ArcCurve`s within tolerance.
+
+**Key Features:**
+* **Flexible Tolerance Controls:** Supports explicit `DevTol` (with `DevTolPresets` and negative-number reset to defaults), length-to-deviation `TolByRatio`, end-tangent angle `TanTol`, `MinArcLength`, and `MinArcBulge`.
+* **PolyCurve & Unit Awareness:** Toggle `PolycurveMode` (`Segments` vs. `Whole`), control `DeleteInput`, and automatically rescale sticky distance tolerances across documents with different unit systems.
+
+#### ccConvertCrvToBezier
+Converts multi-span NURBS curves, `BrepEdge`s, or `PolyCurve` segments into single-span Bezier curves.
+
+**Key Features:**
+* **Multi-Method Degree Solver:** Competes same-degree knot removal, exact uniform-weight de-rationalization, Gauss-Newton/minimax cubic bulge fitting (Degree 3), analytical G2 (Degree $\ge 5$) and 3D G3 (Degree $\ge 7$) Bezier fitters with tolerance-aware control-polygon fairness, and native rebuild fallbacks.
+* **End Continuity & Degree Control:** Choose `PreserveEnds` (`Position`, `Tangency`, `Curvature`), specify ascending `TargetDegrees` or enable `MatchInputDegree`, and toggle `ConvertToNonrational`.
+* **Object Filtering & PolyCurve Support:** Configure `ObjectFilter` inclusions (`Lines`, `Arcs`, `OtherConical`, `Rational`, `Beziers`), `PolycurveMode` (`Segments` vs. `Whole`), `DevTolPresets`, and automatic cross-document unit rescaling.
 
 #### ccConvertCrvToLine
-Replaces linear curve spans with exact line segments.
+Converts near-linear curves, `BrepEdge`s, or `PolyCurve` segments into exact `LineCurve`s within tolerance.
+
+**Key Features:**
+* **Tolerance & Arc Safeguards:** Supports explicit `DevTol` (with `DevTolPresets`), `TolByRatio`, `MinLineLength`, and a `ProcessArcs` toggle that protects both single `ArcCurve`s and co-circular multi-segment `PolyCurve` arcs.
+* **PolyCurve & Unit Awareness:** Toggle `PolycurveMode` (`Segments` vs. `Whole`), control `DeleteInput`, and automatically rescale sticky distance tolerances across documents with different unit systems.
 
 #### ccConvertCrvToUniform
-Converts non-uniform NURBS curves into uniform NURBS curves while strictly respecting geometric deviation tolerances.
+Converts non-uniform or rational NURBS curves, `BrepEdge`s, and `PolyCurve` segments into mathematically uniform NURBS curves while strictly respecting geometric deviation and end-continuity tolerances.
+
+**Key Features:**
+* **Multi-Method Uniform Solver:** Competes exact Boehm knot-insertion subdivision, in-place knot regularization (rational and non-rational), OpenNURBS `Rebuild`, and constrained least-squares/Gauss-Newton B-spline refitting.
+* **Adaptive Span & Continuity Control:** Choose `PreserveEnds` (`Position`, `Tangency`, `Curvature`), optionally enable `IncreaseSpansAsNeeded` (with `MaxSpans` cap), toggle `ConvertToNonrational`, and filter input types via `ObjectFilter` (`Lines`, `Arcs`, `PolycurveSegs`).
 
 #### ccEndBulgeCrv
 An interactive, type-safe alternative to Rhino's native `_EndBulge` command, featuring dialog controls instead of graphics window grip translation for open or non-periodic curves.
@@ -52,38 +74,43 @@ An interactive, type-safe alternative to Rhino's native `_EndBulge` command, fea
 * Viewport analysis modes (e.g., Zebra, Draft Angle, Shaded Views) remain active and dynamically update during slider adjustments.
 
 #### ccMatchCrv
-`ccMatchCrv` is a robust curve-matching engine that aligns curve ends while actively minimizing geometric deviation and mathematically prioritizing the lowest possible degree.
+`ccMatchCrv` is a curve-matching engine for open curves that aligns curve ends across analytical primitives, NURBS curves, and compound curves while minimizing geometric deviation.
 
 **Key Features:**
-* **2D Shared-CV Optimization:** Automatically detects planar constraints and calculates shared control points via tangent and curvature offset intersections. Generates ultra-lightweight Degree 2, 3, or 4 conics and Beziers for G1/G2 matches, bypassing unnecessary native degree elevations.
-* **Internal Continuity Preservation:** Explicitly evaluates and protects internal multi-knot continuity up through G2 or G3 to prevent parametric degradation during endpoint deformation.
-* **Smart Deviation Shootout:** Tests multiple structural candidates (e.g., Point moves, Tangent slides, End Conditions) and selects the optimal result based on ascending degree priority and lowest average deviation.
-* **Inflection Control:** Built-in safeguards optionally prevent the addition of unwanted inflection points.
-* **Interactive UI & CLI:** Features a comprehensive Eto dialog with real-time average/maximum deviation reporting, minimum radius tracking, and a fully scriptable Command Line Interface.
+* **Per-Type Geometry Controls:** Independently configure `Lines` (`Lock`, `Keep as line`, `Convert to NURBS`), `Arcs` (`Lock`, `Keep as arc`, `Convert to NURBS`), and `NURBS` (`Lock`, `Extend/Trim`, `Deform`).
+* **Analytical Primitive & Extend/Trim Solvers:** Computes closed-form Line–Line, Arc–Line, Arc–Arc, and hybrid Primitive–NURBS matches, and supports zero-knot-addition `Extend/Trim` NURBS matching that preserves exact knot multiplicities.
+* **Compound Curve & 3D Planarity Support:** Unwraps and re-wraps end segments of open `PolylineCurve`s and `PolyCurve`s without breaking internal joints, supports exact 3D G3 boundary matching, and locks strict shared-plane planarity on coplanar 3D inputs.
+* **Knot Continuity & Inflection Guards:** Optionally preserves internal multi-knot continuity up through G2 or G3, rejects added inflection points, and ranks candidates (`First`, `Average`, `MinimizeDev`) by lowest average deviation within `Deviation limit`.
+* **Interactive UI & CLI:** Features an Eto dialog with live conduit preview, minimum radius and end-segment deviation reporting, and a fully scriptable Command Line Interface.
 
 #### ccRemoveCrvKnots
-`ccRemoveCrvKnots` optimizes interior knots without altering physical curve geometry.
+`ccRemoveCrvKnots` optimizes interior knots while preserving curve shape and endpoint continuity within deviation tolerance.
 
-* **Domain Normalization:** Applies $D(A) = D(R) \cdot \frac{L(A)}{L(R)}$ across fully multiple joints to equalize derivative speeds before knot deletion, eliminating control point distortion.
-* **Multi-Strategy Solver:** Runs parallel brute-force evaluations (Singular/Plural, Forward/Reverse, and Multiplicity Bracketing) to return the curve with the fewest possible knots within deviation tolerance.
+**Key Features:**
+* **Piecewise-Bezier $C^1$ Domain Matching:** Applies $D(M) = D(R) \cdot \frac{L(M)}{L(R)}$ (including rational end-weight ratios) globally across multi-span curves and incrementally across fully multiple interior joints to equalize derivative speeds before knot deletion.
+* **Minimum-Shift End Preservation:** Uses exact minimum-shift G1/G2 boundary projection and strict per-end continuity verification so preserving end curvature avoids tangential-acceleration deviation spikes and never silently degrades curvature constraints.
+* **Multi-Strategy Solver:** Evaluates direct and domain-matched strategies (Remove All, Singular/Plural Forward/Reverse, and Multiplicity Bracketing) to return the valid curve with the fewest knots and lowest deviation within tolerance.
 
 #### ccSimplifyCrv
-`ccSimplifyCrv` performs greedy span evaluation along curve sub-domains to replace qualified smooth sections with lines, arcs, Beziers, or uniform NURBS curves. 
-* **Granular Control:** Utilizes strict, independent thresholds for `Max crv dev`, `Max angle dev`, `Min seg len`, and `Min arc bulge`.
-* **Seam Preservation:** Mathematically locks the domain structure and parameterization of closed curves during extraction to guarantee zero geometric drifting or `_SelDup` failures.
-* **Interactive UI:** Features a dynamic dialog with live-updating previews and pre/post conversion segment reporting.
-* **Integrated Joint Smoothing:** Optionally heals internal joints up to G1 or G2 continuity. Employs a fail-safe sandbox that only commits control point modifications if the resulting blend stays within the `Max crv dev` tolerance, entirely avoiding unnecessary knot injection.
-* **Ground-Truth Verification:** The dialog's interactive `OK` button mathematically verifies that geometric changes actually occurred before allowing the user to commit, safely intercepting "no-op" executions.
+`ccSimplifyCrv` performs greedy span evaluation along curve sub-domains to replace qualified sections with lines, arcs, Beziers, or uniform NURBS curves while optionally smoothing internal joints and absorbing micro-segments.
+
+**Key Features:**
+* **Upgraded Conversion Pipeline:** Integrates the multi-method Line, Arc, Bezier, Uniform, and joint-smoothing solvers while preserving original `PolyCurve` segment boundaries and global `Min kink angle` corners.
+* **Micro-Segment Absorption:** Automatically absorbs short slivers and micro-facets below `Min seg len` into adjacent segments without flattening circular arcs or breaking sharp corners.
+* **Granular Control & Priority Modes:** Configures `Max crv dev`, `Min kink angle`, `Min seg len`, `Min arc bulge`, and priority between simpler geometry vs. joint continuity.
+* **Integrated Joint Smoothing & Seam Preservation:** Optionally heals internal joints (G1/G2/G3) inside a deviation-bounded sandbox and locks closed-curve seams to prevent geometric drift.
+* **Interactive UI & CLI:** Features a live-preview Eto dialog with ground-truth change verification, pre/post segment reporting, and full CLI support.
 
 #### ccSmoothPolycrvJoints
-`ccSmoothPolycrvJoints` is a dedicated CLI tool to evaluate and heal the internal joints of complex PolyCurves without rebuilding the entire curve.
-* **Targeted Continuity:** Choose between G1, G2-Only, or a smart G2-with-G1-fallback mode that attempts curvature continuity but seamlessly degrades to tangency if the control points are too constrained.
-* **Smart Bypassing:** Automatically scans and skips joints that already meet strict mathematical tolerances (`SkipAngleTolDeg`, `SkipCurvTolPct`) to prevent redundant parameterization shifts.
-* **Deviation Bounding:** Optionally enforces a strict `Max crv dev` tolerance, discarding any smoothing attempts that pull the curve too far from its original shape.
-* **Robust Reporting:** Outputs detailed command-line metrics comparing the pre- and post-operation inflection point counts, minimum radius changes, and maximum geometric deviation.
+`ccSmoothPolycrvJoints` evaluates and heals internal joints of PolyCurves (and chained curve groups) without rebuilding the entire curve, featuring both an interactive Eto dialog with live viewport preview and a scriptable CLI.
+
+**Key Features:**
+* **Targeted Continuity:** Choose between G1, G2, or G3 continuity modes with smart fallback routing when control points are constrained.
+* **Per-Type Geometry Controls:** Independently configure how `Lines`, `Arcs`, and `NURBS` segments are handled (`Lock`, keep primitive / extend-trim, or deform/convert).
+* **Smart Bypassing & Deviation Bounding:** Skips joints already meeting angular/curvature tolerances, preserves sharp corners above `Min kink angle`, and enforces `Max crv dev` limits.
+* **Live Preview & Reporting:** Displays real-time conduit previews and outputs pre/post inflection point counts, minimum radius shifts, and maximum geometric deviation.
 
 ---
-
 ### Surface Commands
 
 #### ccDrape
@@ -116,7 +143,7 @@ An interactive, type-safe alternative to Rhino's native `_EndBulge` command, fea
 #### ccEndBulgeSrf
 An interactive, type-safe alternative to Rhino's native `_EndBulge` command, featuring dialog controls instead of graphics window grip translation for open or non-periodic, untrimmed surface edges.
 
-**See `ccEndBulgeCrv` under **Curve Commands** for **Key Differences from Native `_EndBulge`**.
+See `ccEndBulgeCrv` under **Curve Commands** for **Key Differences from Native `_EndBulge`**.
 
 #### ccMatchSrf
 A precise complement to Rhino's native `_MatchSrf`, designed to strictly preserve input knot and control point structures when matching untrimmed surface edges.

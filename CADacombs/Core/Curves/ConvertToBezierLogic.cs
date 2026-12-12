@@ -206,7 +206,17 @@ namespace CADacombs.Core.Curves
                 }
                 else if (crvIn.IsEllipse() || IsParabolaOrHyperbola(crvIn))
                 {
-                    if (!includeOtherConical) return (null, 0.0, true, "Skipped conical curve.");
+                    // INVARIANT: Every non-rational Degree-2 Bezier is geometrically a parabola (wNorm == 1).
+                    // When OtherConical=No and Beziers=Yes, defer non-rational single-span Beziers to the
+                    // Bezier target-degree check so they can still elevate/convert while rational conics stay skipped.
+                    bool isNonRatBezier = crvIn is NurbsCurve bc && !bc.IsRational && bc.SpanCount == 1;
+                    if (!includeOtherConical)
+                    {
+                        if (isNonRatBezier && includeBeziers)
+                            deferBezierSkipCheck = true;
+                        else
+                            return (null, 0.0, true, "Skipped conical curve.");
+                    }
                 }
                 else
                 {
@@ -351,8 +361,8 @@ namespace CADacombs.Core.Curves
                             nonRatCand.Points.MakeNonRational() &&
                             nonRatCand.IsValid &&
                             !nonRatCand.IsRational &&
-                            VerifyBezierEndContinuity(crvIn, nonRatCand, preserveEnds, angTol, curvTol) &&
-                            Curve.GetDistancesBetweenCurves(crvIn, nonRatCand, distTol, out double nrDev, out _, out _, out _, out _, out _))
+                            VerifyBezierEndContinuity(crvIn, nonRatCand, preserveEnds, angTol, curvTol, preserveEndG3) &&
+                            Curve.GetDistancesBetweenCurves(evalRef, nonRatCand, distTol, out double nrDev, out _, out _, out _, out _, out _))
                         {
                             NurbsCurve acceptedNr = nonRatCand;
                             nonRatCand = null;
@@ -497,7 +507,7 @@ namespace CADacombs.Core.Curves
                             }
 
                             if (endCondPassed &&
-                                VerifyBezierEndContinuity(crvIn, rebuilt, preserveEnds, 0.1 * docAngRad, Math.Max(0.1 * docRelTol, RhinoMath.ZeroTolerance), preserveEndG3) &&
+                                VerifyBezierEndContinuity(crvIn, rebuilt, preserveEnds, angTol, curvTol, preserveEndG3) &&
                                 Curve.GetDistancesBetweenCurves(evalRef, rebuilt, distTol, out double rebDev, out _, out _, out _, out _, out _))
                             {
                                 NurbsCurve rebCand = rebuilt;
@@ -1794,7 +1804,7 @@ namespace CADacombs.Core.Curves
                 }
             }
 
-            // Stage 3b: Tolerance-aware even CV spacing â€” cap fairness sacrifice to <= 50% of activeDevTol on tight/moderate
+            // Stage 3b: Tolerance-aware even CV spacing -- cap fairness sacrifice to <= 50% of activeDevTol on tight/moderate
             // tolerances (opening up to 95% only when activeDevTol is generous, >= 5% of arcLen).
             double fairFrac = activeDevTol >= 0.05 * arcLen ? 0.95 : 0.50;
             double fairDevLimit = Math.Min(0.96 * activeDevTol, fairFrac * activeDevTol);
